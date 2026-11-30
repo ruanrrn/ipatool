@@ -101,6 +101,7 @@
                 <span
                   class="result-item__tag"
                   :class="getSearchResultPurchaseClass(app)"
+                  :title="getSearchResultPurchaseState(app)?.error || ''"
                 >
                   {{ getSearchResultPurchaseLabel(app) }}
                 </span>
@@ -383,6 +384,7 @@ const {
  getSearchResultVersionLabel,
  getSearchResultSizeLabel,
  getSearchResultPriceLabel,
+ getSearchResultPurchaseState,
  getSearchResultPurchaseLabel,
  getSearchResultPurchaseClass,
 } = useSearch(

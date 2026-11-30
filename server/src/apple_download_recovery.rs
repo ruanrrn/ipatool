@@ -14,15 +14,22 @@ pub fn needs_download_recovery(map: &HashMap<String, Value>) -> bool {
     if !failure.is_empty() && failure != "5002" {
         return false;
     }
-    let message = map
+    let raw_message = map
         .get("customerMessage")
         .and_then(Value::as_str)
         .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+        .trim();
+    let message = raw_message.to_ascii_lowercase();
+    let cn_unavailable = (raw_message.contains("不再可用") || raw_message.contains("不再提供"))
+        && !raw_message.contains("登录")
+        && !raw_message.contains("许可")
+        && !raw_message.contains("地区")
+        && !raw_message.contains("商店")
+        && !message.contains("apple");
     message.is_empty()
         || message == "no longer available"
         || message.ends_with(" no longer available")
+        || cn_unavailable
 }
 
 fn scalar(value: &Value) -> String {
@@ -33,6 +40,122 @@ fn scalar(value: &Value) -> String {
     }
 }
 
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_redownload_unavailable_text(text: &str) -> bool {
+    let normalized = collapse_whitespace(text);
+    if normalized.is_empty() {
+        return false;
+    }
+    let lowered = normalized.to_ascii_lowercase();
+    if lowered.contains("storefront")
+        || lowered.contains("region")
+        || lowered.contains("sign in")
+        || lowered.contains("sign-in")
+        || normalized.contains("地区")
+        || normalized.contains("登录")
+    {
+        return false;
+    }
+    lowered == "redownload unavailable with this apple account"
+        || lowered == "redownload unavailable with this apple id"
+        || lowered.contains("redownload unavailable with this apple")
+        || lowered.contains("not available for this apple account")
+        || lowered.contains("bought by a different user")
+        || lowered.contains("license not found")
+        || normalized.contains("重新下载不可用")
+        || normalized.contains("未找到许可")
+        || (normalized.contains("无法使用此") && normalized.contains("重新下载"))
+        || (normalized.contains("无法重新下载")
+            && (lowered.contains("apple")
+                || normalized.contains("账户")
+                || normalized.contains("账号")))
+}
+
+/// Normalize Apple download/entitlement failure payloads so callers see structured
+/// `failureType` codes (e.g. `9610` for unowned apps, `2042` for sign-in required)
+/// even when Apple places the code in `metrics.messageCode` or only returns a
+/// known redownload-unavailable `customerMessage`/`dialog`.
+pub fn normalize_download_failure(map: &mut HashMap<String, Value>) {
+    if map
+        .get("songList")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
+        return;
+    }
+
+    let mut failure = map
+        .get("failureType")
+        .map(scalar)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    if failure.is_empty() {
+        if let Some(code) = map
+            .get("metrics")
+            .and_then(Value::as_object)
+            .and_then(|metrics| metrics.get("messageCode"))
+            .map(scalar)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            failure = code.clone();
+            map.insert("failureType".into(), Value::String(code));
+        }
+    }
+
+    let customer_message = map
+        .get("customerMessage")
+        .and_then(Value::as_str)
+        .map(collapse_whitespace)
+        .unwrap_or_default();
+    let dialog = map.get("dialog").and_then(Value::as_object);
+    let dialog_message = dialog
+        .and_then(|d| d.get("message"))
+        .and_then(Value::as_str)
+        .map(collapse_whitespace)
+        .unwrap_or_default();
+    let dialog_explanation = dialog
+        .and_then(|d| d.get("explanation"))
+        .and_then(Value::as_str)
+        .map(collapse_whitespace)
+        .unwrap_or_default();
+
+    if !matches!(failure.as_str(), "2034" | "2042") {
+        if customer_message.eq_ignore_ascii_case("sign in to the itunes store")
+            || customer_message.eq_ignore_ascii_case("sign-in required")
+            || customer_message.contains("登录到 iTunes Store")
+            || dialog_message.eq_ignore_ascii_case("sign in to the itunes store")
+            || dialog_message.eq_ignore_ascii_case("sign-in required")
+        {
+            map.insert("failureType".into(), Value::String("2042".into()));
+            return;
+        }
+
+        if is_redownload_unavailable_text(&customer_message)
+            || is_redownload_unavailable_text(&dialog_message)
+            || is_redownload_unavailable_text(&dialog_explanation)
+        {
+            map.insert("failureType".into(), Value::String("9610".into()));
+            if customer_message.is_empty() && !dialog_message.is_empty() {
+                map.insert("customerMessage".into(), Value::String(dialog_message));
+            }
+        }
+    }
+}
+
+pub fn is_license_not_found_response(map: &HashMap<String, Value>) -> bool {
+    map.get("failureType")
+        .map(scalar)
+        .map(|s| s.trim().to_string())
+        .as_deref()
+        == Some("9610")
+}
+
 const DISPATCH_HOST: &str = "downloaddispatch.itunes.apple.com";
 const ENT_PATH: &str = "/WebObjects/DownloadDispatch.woa/wa/ent/download";
 const MAX_HELPER_OUTPUT: usize = 1024 * 1024;
@@ -40,7 +163,12 @@ const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 const USER_AGENT: &str =
     "Configurator/2.18 (Macintosh; OS X 15.3.2; 24D81) AppleWebKit/0620.2.4.11.6";
 
-fn payload(guid: &str, appid: &str, version: &str, blob: Option<&str>) -> Result<Vec<u8>, String> {
+fn payload(
+    guid: &str,
+    appid: &str,
+    version: Option<&str>,
+    blob: Option<&str>,
+) -> Result<Vec<u8>, String> {
     use base64::Engine;
     let mut d = plist::Dictionary::new();
     for (k, v) in [
@@ -65,14 +193,18 @@ fn payload(guid: &str, appid: &str, version: &str, blob: Option<&str>) -> Result
                 .into(),
         );
         d.insert("kbsync".into(), blob.into());
-        d.insert("externalVersionId".into(), version.into());
+        if let Some(version) = version.filter(|v| !v.is_empty()) {
+            d.insert("externalVersionId".into(), version.into());
+        }
     } else {
         d.insert(
             "salableAdamId".into(),
             plist::Value::Integer(appid.parse::<u64>().map_err(|_| "invalid app ID")?.into()),
         );
         d.insert("serialNumber".into(), "0".into());
-        d.insert("appExtVrsId".into(), version.into());
+        if let Some(version) = version.filter(|v| !v.is_empty()) {
+            d.insert("appExtVrsId".into(), version.into());
+        }
     }
     let mut out = Vec::new();
     plist::to_writer_xml(&mut out, &d).map_err(|_| "encode download plist")?;
@@ -82,11 +214,12 @@ fn payload(guid: &str, appid: &str, version: &str, blob: Option<&str>) -> Result
 fn validate(
     mut map: HashMap<String, Value>,
     appid: &str,
-    version: &str,
+    version: Option<&str>,
 ) -> Result<HashMap<String, Value>, String> {
+    normalize_download_failure(&mut map);
     if map
         .get("failureType")
-        .is_some_and(|v| !scalar(v).is_empty())
+        .is_some_and(|v| !scalar(v).trim().is_empty())
     {
         // Preserve Apple's structured failure for the caller's auth/license handling.
         // This is terminal for this endpoint: never hide it by trying legacy.
@@ -108,9 +241,12 @@ fn validate(
         return Err("download response must contain exactly one item".into());
     }
     let metadata = &items[0]["metadata"];
-    if scalar(&metadata["itemId"]) != appid
-        || scalar(&metadata["softwareVersionExternalIdentifier"]) != version
-    {
+    let returned_version = scalar(&metadata["softwareVersionExternalIdentifier"]);
+    let version_matches = match version {
+        Some(expected) => returned_version == expected,
+        None => !returned_version.is_empty(),
+    };
+    if scalar(&metadata["itemId"]) != appid || !version_matches {
         return Err("download response does not match requested app or version".into());
     }
     if metadata["softwareVersionBundleId"]
@@ -133,25 +269,27 @@ fn offer_version(value: &Value, appid: &str) -> Result<Option<String>, String> {
     let Some(offers) = value["results"][appid]["offers"].as_array() else {
         return Ok(None);
     };
-    let Some(offer) = offers.first() else {
+    if offers.is_empty() {
         return Ok(None);
-    };
-    let mut version = scalar(&offer["version"]["externalId"]);
-    if version.is_empty() {
-        if let Some(params) = offer["buyParams"].as_str() {
-            version = reqwest::Url::parse(&format!("https://example.invalid/?{params}"))
-                .map_err(|_| "invalid MDM buy params")?
-                .query_pairs()
-                .find(|(k, _)| k == "appExtVrsId")
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
+    }
+    for offer in offers {
+        let mut version = scalar(&offer["version"]["externalId"]);
+        if version.is_empty() {
+            if let Some(params) = offer["buyParams"].as_str() {
+                version = reqwest::Url::parse(&format!("https://example.invalid/?{params}"))
+                    .map_err(|_| "invalid MDM buy params")?
+                    .query_pairs()
+                    .find(|(k, _)| k == "appExtVrsId")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+            }
+        }
+        if !version.is_empty() {
+            numeric_id(&version, "external version ID")?;
+            return Ok(Some(version));
         }
     }
-    if version.is_empty() {
-        return Err("MDM offer has no external version ID".into());
-    }
-    numeric_id(&version, "external version ID")?;
-    Ok(Some(version))
+    Err("MDM offer has no external version ID".into())
 }
 
 fn numeric_id(value: &str, name: &str) -> Result<(), String> {
@@ -213,7 +351,7 @@ async fn dispatch(
     headers: HeaderMap,
     guid: &str,
     appid: &str,
-    version: &str,
+    version: Option<&str>,
     blob: Option<&str>,
 ) -> Result<HashMap<String, Value>, String> {
     let mut safe = HeaderMap::new();
@@ -402,7 +540,7 @@ async fn lookup_version(
     base: &str,
     appid: &str,
     region: &str,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     for catalog in ["enterprisestore", "iphone", "ipad"] {
         let response = public
             .get(base)
@@ -423,10 +561,26 @@ async fn lookup_version(
         let data: Value =
             serde_json::from_slice(&bytes).map_err(|_| "invalid public MDM response")?;
         if let Some(version) = offer_version(&data, appid)? {
-            return Ok(version);
+            return Ok(Some(version));
         }
     }
-    Err("public MDM catalogs returned no iOS version".into())
+    Ok(None)
+}
+
+fn public_mdm_client() -> Result<&'static reqwest::Client, String> {
+    // Public catalog has no cookie store, account default headers, or redirect replay.
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|_| "build public MDM client".to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 struct RecoveryRequest<'a> {
@@ -502,17 +656,24 @@ async fn recover_using(
         return Err("invalid MDM storefront region".into());
     }
     let slot = blob_slot(&dsid, guid)?;
-    // Public catalog has no cookie store, account default headers, or redirect replay.
-    let public = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| "build public MDM client")?;
+    let public = public_mdm_client()?;
     let resolve = async {
         if let Some(version) = version {
-            Ok(version.to_string())
+            Some(version.to_string())
         } else {
-            lookup_version(&public, targets.mdm, appid, region).await
+            // If public MDM catalogs have no offer for an unpinned check (e.g. delisted
+            // or non-standard catalog app), allow unpinned ent/download as upstream does.
+            match lookup_version(public, targets.mdm, appid, region).await {
+                Ok(found) => found,
+                Err(err) => {
+                    log::warn!(
+                        "MDM version lookup failed for app {}; falling back to unpinned recovery: {}",
+                        appid,
+                        err
+                    );
+                    None
+                }
+            }
         }
     };
     let generate = async {
@@ -522,17 +683,29 @@ async fn recover_using(
         shared_blob(&slot, helper, guid, &dsid, helper_timeout).await
     };
     // MDM (at most 3 x 10s) overlaps slow guest generation rather than extending it.
-    let (version, blob) = tokio::join!(resolve, generate);
-    let version = version?;
+    let (resolved_version, blob) = tokio::join!(resolve, generate);
     match blob {
         Ok(blob) => {
             let url = format!("{}?guid={guid}", targets.ent);
-            let result = dispatch(client, &url, headers, guid, appid, &version, Some(&blob)).await;
-            if result.is_err()
-                || result
-                    .as_ref()
-                    .is_ok_and(|map| map.get("_state").and_then(Value::as_str) == Some("failure"))
-            {
+            let result = dispatch(
+                client,
+                &url,
+                headers,
+                guid,
+                appid,
+                resolved_version.as_deref(),
+                Some(&blob),
+            )
+            .await;
+            // A 9610 license-not-found proves Apple accepted the kbsync blob and simply
+            // reported that this account does not own the app; keep the blob cached so
+            // batch purchase checks do not thrash Unicorn regeneration.
+            let should_evict = result.is_err()
+                || result.as_ref().is_ok_and(|map| {
+                    map.get("_state").and_then(Value::as_str) == Some("failure")
+                        && !is_license_not_found_response(map)
+                });
+            if should_evict {
                 let mut guard = slot.lock().await;
                 if guard
                     .as_ref()
@@ -546,9 +719,17 @@ async fn recover_using(
         }
         Err(helper_error) => {
             let url = format!("{}?guid={guid}", targets.redownload);
-            dispatch(client, &url, headers, guid, appid, &version, None)
-                .await
-                .map_err(|e| format!("{helper_error}; legacy recovery failed: {e}"))
+            dispatch(
+                client,
+                &url,
+                headers,
+                guid,
+                appid,
+                resolved_version.as_deref(),
+                None,
+            )
+            .await
+            .map_err(|e| format!("{helper_error}; legacy recovery failed: {e}"))
         }
     }
 }
@@ -939,7 +1120,7 @@ mod tests {
             lookup_version(&public, &format!("http://{addr}/lookup"), "123", "US")
                 .await
                 .unwrap(),
-            "456"
+            Some("456".to_string())
         );
         server.await.unwrap();
     }
@@ -947,7 +1128,7 @@ mod tests {
     #[test]
     fn ent_payload_matches_upstream_xml_types_and_serial() {
         use base64::Engine;
-        let body = payload("001122334455", "123", "456", Some("YmxvYg==")).unwrap();
+        let body = payload("001122334455", "123", Some("456"), Some("YmxvYg==")).unwrap();
         let p: plist::Value = plist::from_bytes(&body).unwrap();
         let d = p.as_dictionary().unwrap();
         assert_eq!(d["salableAdamId"].as_string(), Some("123"));
@@ -959,8 +1140,12 @@ mod tests {
             base64::engine::general_purpose::STANDARD
                 .encode([0x54, 0xc8, 0xb0, 0xa9, 0x88, 0x22, 0x33, 0x44, 0x55])
         );
+        let unpinned = payload("001122334455", "123", None, Some("YmxvYg==")).unwrap();
+        let p: plist::Value = plist::from_bytes(&unpinned).unwrap();
+        let d = p.as_dictionary().unwrap();
+        assert!(!d.contains_key("externalVersionId"));
         let p: plist::Value =
-            plist::from_bytes(&payload("001122334455", "123", "456", None).unwrap()).unwrap();
+            plist::from_bytes(&payload("001122334455", "123", Some("456"), None).unwrap()).unwrap();
         let d = p.as_dictionary().unwrap();
         assert_eq!(d["appExtVrsId"].as_string(), Some("456"));
         assert_eq!(d["serialNumber"].as_string(), Some("0"));
@@ -977,11 +1162,12 @@ mod tests {
     #[test]
     fn validation_requires_one_exact_app_version_and_package_url() {
         let good = json!({"songList":[{"URL":"https://example.test/app", "metadata":{"itemId":123,"softwareVersionExternalIdentifier":456,"softwareVersionBundleId":"com.example.app"}}]});
-        assert!(validate(map(good.clone()), "123", "456").is_ok());
-        for code in ["2034", "2042", "5002"] {
+        assert!(validate(map(good.clone()), "123", Some("456")).is_ok());
+        assert!(validate(map(good.clone()), "123", None).is_ok());
+        for code in ["2034", "2042", "5002", "9610"] {
             let failure =
                 map(json!({"failureType":code,"customerMessage":"Original Apple diagnostic"}));
-            let result = validate(failure.clone(), "123", "456").unwrap();
+            let result = validate(failure.clone(), "123", Some("456")).unwrap();
             assert_eq!(result["failureType"], failure["failureType"]);
             assert_eq!(result["customerMessage"], failure["customerMessage"]);
             assert_eq!(result["_state"], "failure");
@@ -991,19 +1177,46 @@ mod tests {
             json!({"songList":[]}),
             json!({"customerMessage":"No Longer Available"}),
         ] {
-            assert!(validate(map(bad), "123", "456").is_err());
+            assert!(validate(map(bad), "123", Some("456")).is_err());
         }
-        assert!(validate(map(good.clone()), "124", "456").is_err());
-        assert!(validate(map(good.clone()), "123", "457").is_err());
+        assert!(validate(map(good.clone()), "124", Some("456")).is_err());
+        assert!(validate(map(good.clone()), "123", Some("457")).is_err());
         let mut bad = good.clone();
         bad["songList"][0]["URL"] = json!("");
-        assert!(validate(map(bad), "123", "456").is_err());
+        assert!(validate(map(bad), "123", Some("456")).is_err());
         let mut bad = good.clone();
         bad["songList"]
             .as_array_mut()
             .unwrap()
             .push(good["songList"][0].clone());
-        assert!(validate(map(bad), "123", "456").is_err());
+        assert!(validate(map(bad), "123", Some("456")).is_err());
+    }
+
+    #[test]
+    fn ent_unowned_and_auth_responses_normalize_to_structured_failure_codes() {
+        for unowned in [
+            json!({"customerMessage": "Redownload Unavailable with This Apple Account"}),
+            json!({"dialog": {"message": "Redownload Unavailable with This Apple Account", "explanation": "This redownload is not available for this Apple Account either because it was bought by a different user or the item was refunded or cancelled."}}),
+            json!({"customerMessage": "无法使用此 Apple 账户重新下载"}),
+            json!({"metrics": {"messageCode": "9610"}, "customerMessage": "Localized error"}),
+            json!({"metrics": {"messageCode": 9610}}),
+            json!({"failureType": "5002", "customerMessage": "Redownload Unavailable with This Apple Account"}),
+        ] {
+            let result = validate(map(unowned), "123", Some("456")).unwrap();
+            assert_eq!(result["_state"], "failure");
+            assert_eq!(result["failureType"], "9610");
+            assert!(is_license_not_found_response(&result));
+        }
+
+        let signin = validate(
+            map(json!({"customerMessage": "Sign In to the iTunes Store"})),
+            "123",
+            Some("456"),
+        )
+        .unwrap();
+        assert_eq!(signin["_state"], "failure");
+        assert_eq!(signin["failureType"], "2042");
+        assert!(!is_license_not_found_response(&signin));
     }
 
     #[test]
@@ -1018,6 +1231,14 @@ mod tests {
                 Some("456".into())
             );
         }
+        assert_eq!(
+            offer_version(
+                &json!({"results":{"123":{"offers":[{},{"version":{"externalId":789}}]}}}),
+                "123"
+            )
+            .unwrap(),
+            Some("789".into())
+        );
         assert_eq!(offer_version(&json!({"results":{}}), "123").unwrap(), None);
         assert!(offer_version(&json!({"results":{"123":{"offers":[{}]}}}), "123").is_err());
     }
@@ -1051,7 +1272,7 @@ mod tests {
             headers,
             "001122334455",
             "123",
-            "456",
+            Some("456"),
             Some("YmxvYg=="),
         )
         .await
@@ -1061,6 +1282,78 @@ mod tests {
         assert!(!error.contains("SECRET"));
         assert!(!error.contains("stolen"));
         server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kbsync_blob_is_retained_after_9610_unowned_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let helper = script("import json,sys\nwith open(sys.argv[0]+'.count','a') as f: f.write('run\\n')\nprint(json.dumps({'kbsync':'YmxvYg=='}))");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                let _ = socket.read(&mut buf).await.unwrap();
+                let value = map(json!({
+                    "customerMessage": "Redownload Unavailable with This Apple Account"
+                }));
+                let mut body = Vec::new();
+                plist::to_writer_xml(&mut body, &value).unwrap();
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-dsid", "98765099".parse().unwrap());
+        headers.insert("x-token", "secret".parse().unwrap());
+        headers.insert("x-apple-store-front", "143441-1,29".parse().unwrap());
+        let ent = format!("http://{addr}/ent");
+        for _ in 0..2 {
+            let result = recover_using(
+                RecoveryRequest {
+                    client: &client,
+                    headers: headers.clone(),
+                    guid: "001122334499",
+                    appid: "123",
+                    version: Some("456"),
+                    region: "US",
+                },
+                Targets {
+                    ent: &ent,
+                    redownload: "http://127.0.0.1:1/legacy",
+                    mdm: "http://127.0.0.1:1/mdm",
+                },
+                &helper,
+                std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["_state"], "failure");
+            assert_eq!(result["failureType"], "9610");
+        }
+        server.await.unwrap();
+        let count = helper.with_file_name(format!(
+            "{}.count",
+            helper.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\n");
+        std::fs::remove_file(count).unwrap();
+        std::fs::remove_file(helper).unwrap();
     }
 
     #[test]
@@ -1086,6 +1379,7 @@ mod tests {
             json!({"songList": []}),
             json!({"failureType":"5002"}),
             json!({"customerMessage":"This item is no longer available"}),
+            json!({"customerMessage":"此项目已不再可用。"}),
         ] {
             assert!(needs_download_recovery(&map(value)));
         }
@@ -1098,6 +1392,7 @@ mod tests {
             json!({"failureType":"5002","customerMessage":"Please sign in"}),
             json!({"customerMessage":"Your session has expired"}),
             json!({"customerMessage":"No longer available","failureType":"2034"}),
+            json!({"customerMessage":"无法使用此 Apple 账户重新下载"}),
             json!({"songList":[{"URL":"https://example.test/app"}]}),
             json!({"songList":{}}),
         ] {
