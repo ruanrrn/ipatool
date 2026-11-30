@@ -109,13 +109,34 @@ fn get_value_from_map<'a>(
     map.get(key)
 }
 
+fn combined_error_text(result: &std::collections::HashMap<String, Value>) -> String {
+    let mut parts = Vec::new();
+    for key in ["failureType", "customerMessage", "message"] {
+        match get_value_from_map(result, key) {
+            Some(Value::String(s)) if !s.trim().is_empty() => parts.push(s.trim().to_string()),
+            Some(Value::Number(n)) => parts.push(n.to_string()),
+            _ => {}
+        }
+    }
+    if let Some(dialog_msg) = get_value_from_map(result, "dialog")
+        .and_then(|v| v.as_object())
+        .and_then(|d| d.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(dialog_msg.to_string());
+    }
+    parts.join(" ")
+}
+
 fn is_session_error(result: &std::collections::HashMap<String, Value>) -> bool {
-    let error_msg = get_value_from_map(result, "failureType")
-        .or(get_value_from_map(result, "customerMessage"))
-        .or(get_value_from_map(result, "message"))
-        .and_then(|v: &Value| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
+    if crate::apple_auth::is_session_auth_failure(result) {
+        return true;
+    }
+
+    let raw = combined_error_text(result);
+    let error_msg = raw.to_lowercase();
 
     let session_error_patterns = [
         "session expired",
@@ -126,11 +147,53 @@ fn is_session_error(result: &std::collections::HashMap<String, Value>) -> bool {
         "token expired",
         "invalid token",
         "not authenticated",
+        "sign in to the itunes store",
+        "sign-in required",
     ];
 
     session_error_patterns
         .iter()
         .any(|pattern| error_msg.contains(pattern))
+        || raw.contains("登录到 iTunes Store")
+}
+
+fn is_license_error(result: &std::collections::HashMap<String, Value>) -> bool {
+    if crate::apple_auth::is_session_auth_failure(result) {
+        return false;
+    }
+    if crate::apple_download_recovery::is_license_not_found_response(result) {
+        return true;
+    }
+
+    let raw = combined_error_text(result);
+    let lowered = raw.to_lowercase();
+    if lowered.contains("storefront")
+        || lowered.contains("region")
+        || lowered.contains("sign in")
+        || lowered.contains("sign-in")
+        || lowered.contains("2042")
+        || lowered.contains("2034")
+        || lowered.contains("not in this store")
+        || lowered.contains("not valid for use in the")
+        || raw.contains("地区")
+        || raw.contains("登录")
+    {
+        return false;
+    }
+
+    lowered.contains("license not found")
+        || lowered.contains("not purchased")
+        || lowered.contains("not owned")
+        || lowered.contains("redownload unavailable with this apple")
+        || lowered.contains("not available for this apple account")
+        || lowered.contains("bought by a different user")
+        || lowered.contains("not found")
+        || raw.contains("未购买")
+        || raw.contains("未领取")
+        || raw.contains("未授权")
+        || raw.contains("未找到许可")
+        || raw.contains("重新下载不可用")
+        || (raw.contains("无法使用此") && raw.contains("重新下载"))
 }
 
 pub fn get_license_error_message(result: &std::collections::HashMap<String, Value>) -> String {
@@ -455,20 +518,8 @@ pub async fn download_ipa_with_account<S: AppleAuthService>(
         });
     }
 
-    let error_msg = get_value_from_map(&app, "failureType")
-        .or(get_value_from_map(&app, "customerMessage"))
-        .or(get_value_from_map(&app, "message"))
-        .and_then(|v: &Value| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    let is_license_error = error_msg.contains("license")
-        || error_msg.contains("not found")
-        || error_msg.contains("未购买")
-        || error_msg.contains("未授权");
-
     let current_state = get_state(&app);
-    if current_state != Some(&Value::String("success".to_string())) && is_license_error {
+    if current_state != Some(&Value::String("success".to_string())) && is_license_error(&app) {
         if params.auto_purchase {
             params.on_progress(DownloadProgress {
                 phase: "auth".to_string(),
@@ -535,8 +586,14 @@ pub async fn download_ipa_with_account<S: AppleAuthService>(
     if get_state(&app) != Some(&Value::String("success".to_string())) {
         let error_msg = get_value_from_map(&app, "customerMessage")
             .and_then(|v: &Value| v.as_str())
-            .unwrap_or("下载失败")
-            .to_string();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                let fallback = combined_error_text(&app);
+                (!fallback.is_empty()).then_some(fallback)
+            })
+            .unwrap_or_else(|| "下载失败".to_string());
 
         return Ok(DownloadResult {
             ok: false,
@@ -1297,5 +1354,153 @@ mod tests {
             assert_eq!(signature, expected);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct NormalizedFailureStore {
+        first_response: HashMap<String, Value>,
+        song: Option<Value>,
+        download_calls: AtomicUsize,
+        license_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl AppleAuthService for NormalizedFailureStore {
+        async fn download_product(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &AuthInfo,
+        ) -> Result<HashMap<String, Value>, Box<dyn std::error::Error + Send + Sync>> {
+            let call = self.download_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Ok(self.first_response.clone());
+            }
+            Ok(HashMap::from([
+                ("_state".to_string(), Value::String("success".to_string())),
+                (
+                    "songList".to_string(),
+                    Value::Array(self.song.clone().into_iter().collect()),
+                ),
+            ]))
+        }
+
+        async fn ensure_license(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &AuthInfo,
+        ) -> Result<HashMap<String, Value>, Box<dyn std::error::Error + Send + Sync>> {
+            self.license_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(HashMap::from([(
+                "_state".to_string(),
+                Value::String("success".to_string()),
+            )]))
+        }
+    }
+
+    #[tokio::test]
+    async fn download_worker_recognizes_normalized_9610_and_2042_failures() {
+        let dir = temp_download_dir("normalized-failures");
+        let download_path = dir.to_string_lossy().into_owned();
+
+        // 1) auto_purchase=false with normalized 9610 reports needs_purchase=true
+        let mut unowned = HashMap::from([
+            ("_state".to_string(), Value::String("failure".to_string())),
+            (
+                "customerMessage".to_string(),
+                Value::String("license not found".to_string()),
+            ),
+        ]);
+        crate::apple_download_recovery::normalize_download_failure(&mut unowned);
+        assert_eq!(
+            unowned.get("failureType"),
+            Some(&Value::String("9610".into()))
+        );
+
+        let store_no_buy = NormalizedFailureStore {
+            first_response: unowned.clone(),
+            song: None,
+            download_calls: AtomicUsize::new(0),
+            license_calls: AtomicUsize::new(0),
+        };
+        let res = download_ipa_with_account(DownloadParams {
+            store: &store_no_buy,
+            email: "u@example.com",
+            appid: "123",
+            app_ver_id: Some("1234"),
+            download_path: &download_path,
+            auto_purchase: false,
+            token: None,
+            progress_callback: None,
+        })
+        .await
+        .unwrap();
+        assert!(!res.ok);
+        assert!(res.needs_purchase);
+        assert!(!res.needs_reauth);
+        assert_eq!(store_no_buy.license_calls.load(Ordering::SeqCst), 0);
+
+        // 2) auto_purchase=true with normalized 9610 invokes ensure_license and completes download
+        let url = serve_file(Arc::new(sample_ipa(b"binary")), |_, _| None).await;
+        let store_auto_buy = NormalizedFailureStore {
+            first_response: unowned,
+            song: Some(song_for(&url)),
+            download_calls: AtomicUsize::new(0),
+            license_calls: AtomicUsize::new(0),
+        };
+        let res = download_ipa_with_account(DownloadParams {
+            store: &store_auto_buy,
+            email: "u@example.com",
+            appid: "123",
+            app_ver_id: Some("1234"),
+            download_path: &download_path,
+            auto_purchase: true,
+            token: None,
+            progress_callback: None,
+        })
+        .await
+        .unwrap();
+        assert!(res.ok);
+        assert!(!res.needs_purchase);
+        assert_eq!(store_auto_buy.license_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store_auto_buy.download_calls.load(Ordering::SeqCst), 2);
+
+        // 3) normalized 2042 session error reports needs_reauth=true and skips ensure_license
+        let mut expired = HashMap::from([
+            ("_state".to_string(), Value::String("failure".to_string())),
+            (
+                "customerMessage".to_string(),
+                Value::String("Sign In to the iTunes Store".to_string()),
+            ),
+        ]);
+        crate::apple_download_recovery::normalize_download_failure(&mut expired);
+        assert_eq!(
+            expired.get("failureType"),
+            Some(&Value::String("2042".into()))
+        );
+        let store_expired = NormalizedFailureStore {
+            first_response: expired,
+            song: None,
+            download_calls: AtomicUsize::new(0),
+            license_calls: AtomicUsize::new(0),
+        };
+        let res = download_ipa_with_account(DownloadParams {
+            store: &store_expired,
+            email: "u@example.com",
+            appid: "123",
+            app_ver_id: Some("1234"),
+            download_path: &download_path,
+            auto_purchase: true,
+            token: None,
+            progress_callback: None,
+        })
+        .await
+        .unwrap();
+        assert!(!res.ok);
+        assert!(res.needs_reauth);
+        assert!(!res.needs_purchase);
+        assert_eq!(store_expired.license_calls.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
