@@ -138,17 +138,26 @@ pub fn get_license_error_message(result: &std::collections::HashMap<String, Valu
         .and_then(|v: &Value| v.as_str())
         .unwrap_or("");
 
-    let failure_type = get_value_from_map(result, "failureType")
-        .and_then(|v: &Value| v.as_str())
-        .unwrap_or("");
+    let failure_type = match get_value_from_map(result, "failureType") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+
+    if failure_type.trim() == "9610" {
+        return "您尚未购买此应用".to_string();
+    }
 
     let error_msg = format!("{} {}", customer_message, failure_type).to_lowercase();
 
     let license_error_map = [
         ("license not found", "您尚未购买此应用，正在尝试免费获取..."),
+        ("redownload unavailable with this apple", "您尚未购买此应用"),
+        ("not available for this apple account", "您尚未购买此应用"),
         ("not found", "未找到此应用，请检查 App ID 是否正确"),
         ("not purchased", "您尚未购买此应用"),
         ("未购买", "您尚未购买此应用"),
+        ("重新下载不可用", "您尚未购买此应用"),
         ("未找到", "未找到此应用"),
         ("unauthorized", "无权下载此应用"),
         ("invalid request", "无效的请求"),
@@ -167,7 +176,7 @@ pub fn get_license_error_message(result: &std::collections::HashMap<String, Valu
         return customer_message.to_string();
     }
     if !failure_type.trim().is_empty() {
-        return failure_type.to_string();
+        return failure_type;
     }
 
     "下载失败：Apple 未返回具体错误信息".to_string()

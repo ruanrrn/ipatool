@@ -65,7 +65,7 @@
             </div>
 
             <div
-              v-if="purchaseRequired && versionsFetched"
+              v-if="versionsFetched && !checkingPurchaseStatus && (purchaseRequired || downloadBlockedReason)"
               class="version-sheet__section"
             >
               <div class="download-disabled-hint">

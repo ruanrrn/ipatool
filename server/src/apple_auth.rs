@@ -1236,6 +1236,7 @@ impl Store {
         let body_text = response.text().await?;
         let mut result = parse_apple_plist_response(&body_text)
             .map_err(|e| format!("failed to parse download response: {}", e))?;
+        crate::apple_download_recovery::normalize_download_failure(&mut result);
         if crate::apple_download_recovery::needs_download_recovery(&result) {
             log::info!("Apple legacy download returned no usable item; requesting device-bound DownloadDispatch authorization");
             result = crate::apple_download_recovery::recover(
@@ -1252,11 +1253,11 @@ impl Store {
             .await
             .map_err(|e| format!("Apple 下载授权恢复失败: {e}"))?;
         }
-        let has_failure = result
-            .get("failureType")
-            .and_then(|v| v.as_str())
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+        let has_failure = result.get("failureType").is_some_and(|v| match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Number(_) => true,
+            _ => false,
+        });
         let has_song_list = result
             .get("songList")
             .and_then(|v| v.as_array())

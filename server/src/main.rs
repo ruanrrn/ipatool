@@ -351,38 +351,111 @@ const COMMUNITY_ARCHIVE_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const STORE_STATUS_CACHE_TTL_SECS: u64 = 3600; // 1 hour
 const LOCAL_DELISTED_CANDIDATES_CACHE_TTL_SECS: u64 = 60; // 1 minute
 const STORE_STATUS_CHECK_CONCURRENCY: usize = 8;
+const PURCHASE_STATUS_CHECK_CONCURRENCY: usize = 4;
 
 fn canonical_purchase_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
+fn apple_scalar_value(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_apple_failure_message(
+    result: &std::collections::HashMap<String, serde_json::Value>,
+) -> String {
+    result
+        .get("customerMessage")
+        .and_then(apple_scalar_value)
+        .or_else(|| {
+            result
+                .get("dialog")
+                .and_then(|v| v.as_object())
+                .and_then(|d| d.get("message"))
+                .and_then(apple_scalar_value)
+        })
+        .or_else(|| result.get("failureType").and_then(apple_scalar_value))
+        .or_else(|| result.get("message").and_then(apple_scalar_value))
+        .unwrap_or_else(|| "下载失败".to_string())
+}
+
 fn purchase_requires_login(error: &str) -> bool {
     let lowered = error.to_lowercase();
     lowered.contains("2042")
+        || lowered.contains("2034")
         || lowered.contains("sign in to the itunes store")
+        || lowered.contains("sign-in required")
         || error.contains("登录到 iTunes Store")
 }
 
+fn purchase_result_requires_login(
+    result: &std::collections::HashMap<String, serde_json::Value>,
+    error: &str,
+) -> bool {
+    ipa_webtool_services::apple_auth::is_session_auth_failure(result)
+        || purchase_requires_login(error)
+}
+
 fn purchase_required(error: &str) -> bool {
-    let lowered = error.to_lowercase();
+    let trimmed = error.trim();
+    let lowered = trimmed.to_lowercase();
     if lowered.contains("storefront")
         || lowered.contains("region")
         || lowered.contains("sign in")
+        || lowered.contains("sign-in")
         || lowered.contains("2042")
-        || error.contains("地区")
-        || error.contains("登录")
+        || lowered.contains("2034")
+        || lowered.contains("not in this store")
+        || lowered.contains("not valid for use in the")
+        || trimmed.contains("地区")
+        || trimmed.contains("登录")
     {
         return false;
     }
-    lowered.contains("license not found")
+    trimmed == "9610"
+        || lowered.contains("license not found")
         || lowered.contains("not purchased")
         || lowered.contains("not owned")
-        || error.contains("未购买")
-        || error.contains("未领取")
+        || lowered.contains("redownload unavailable with this apple")
+        || lowered.contains("not available for this apple account")
+        || lowered.contains("bought by a different user")
+        || trimmed.contains("未购买")
+        || trimmed.contains("未领取")
+        || trimmed.contains("未找到许可")
+        || trimmed.contains("重新下载不可用")
+        || (trimmed.contains("无法使用此") && trimmed.contains("重新下载"))
 }
 
+fn purchase_result_requires_purchase(
+    result: &std::collections::HashMap<String, serde_json::Value>,
+    error: &str,
+) -> bool {
+    if ipa_webtool_services::apple_auth::is_session_auth_failure(result) {
+        return false;
+    }
+    if ipa_webtool_services::apple_download_recovery::is_license_not_found_response(result) {
+        return true;
+    }
+    purchase_required(error)
+}
+
+#[cfg(test)]
 fn purchase_failure_error(error: &str) -> Option<String> {
     (!purchase_required(error)).then(|| error.to_string())
+}
+
+fn purchase_result_failure_error(
+    result: &std::collections::HashMap<String, serde_json::Value>,
+    error: &str,
+) -> Option<String> {
+    (!purchase_result_requires_purchase(result, error)).then(|| error.to_string())
 }
 
 fn purchase_database_error(error: impl std::fmt::Display) -> HttpResponse {
@@ -2660,6 +2733,62 @@ mod tests {
         }
         assert!(purchase_required("license not found"));
         assert!(purchase_required("You have not purchased this app"));
+        assert!(purchase_required("9610"));
+        assert!(purchase_required(
+            "Redownload Unavailable with This Apple Account"
+        ));
+        assert!(purchase_required("无法使用此 Apple 账户重新下载"));
+        assert!(!purchase_required("Account not in this store"));
+        assert!(!purchase_required(
+            "Your account is not valid for use in the Chinese store"
+        ));
+    }
+
+    #[test]
+    fn purchase_result_classifies_9610_and_ent_redownload_unavailable_as_not_owned() {
+        for map in [
+            HashMap::from([
+                ("failureType".into(), serde_json::json!("9610")),
+                (
+                    "customerMessage".into(),
+                    serde_json::json!("Localized Apple message"),
+                ),
+            ]),
+            HashMap::from([("failureType".into(), serde_json::json!(9610))]),
+            HashMap::from([(
+                "customerMessage".into(),
+                serde_json::json!("Redownload Unavailable with This Apple Account"),
+            )]),
+            HashMap::from([(
+                "dialog".into(),
+                serde_json::json!({
+                    "message": "Redownload Unavailable with This Apple Account"
+                }),
+            )]),
+        ] {
+            let msg = extract_apple_failure_message(&map);
+            assert!(
+                purchase_result_requires_purchase(&map, &msg),
+                "expected not_owned for {map:?}"
+            );
+            assert_eq!(purchase_result_failure_error(&map, &msg), None);
+            assert!(!purchase_result_requires_login(&map, &msg));
+        }
+
+        let auth_expired = HashMap::from([
+            ("failureType".into(), serde_json::json!("2042")),
+            (
+                "customerMessage".into(),
+                serde_json::json!("Sign In to the iTunes Store"),
+            ),
+        ]);
+        let auth_msg = extract_apple_failure_message(&auth_expired);
+        assert!(!purchase_result_requires_purchase(&auth_expired, &auth_msg));
+        assert!(purchase_result_requires_login(&auth_expired, &auth_msg));
+        assert_eq!(
+            purchase_result_failure_error(&auth_expired, &auth_msg),
+            Some("Sign In to the iTunes Store".into())
+        );
     }
 
     #[test]
@@ -2842,15 +2971,9 @@ async fn start_download_direct(
                     .unwrap_or("failure");
 
                 if state != "success" {
-                    let error_message = result
-                        .get("customerMessage")
-                        .or(result.get("failureType"))
-                        .or(result.get("message"))
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("下载失败")
-                        .to_string();
-
-                    let is_license_error = purchase_required(&error_message);
+                    let error_message = extract_apple_failure_message(&result);
+                    let is_license_error =
+                        purchase_result_requires_purchase(&result, &error_message);
 
                     if is_license_error {
                         return HttpResponse::BadRequest().json(serde_json::json!({
@@ -3578,22 +3701,13 @@ async fn get_download_url(
                     }
                 }
 
-                let error_msg = result
-                    .get("customerMessage")
-                    .or(result.get("failureType"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("无法获取下载链接");
+                let error_msg = extract_apple_failure_message(&result);
 
-                HttpResponse::BadRequest().json(ApiResponse::<String>::error(error_msg.to_string()))
+                HttpResponse::BadRequest().json(ApiResponse::<String>::error(error_msg))
             } else {
                 // 检查是否需要购买
-                let error_msg = result
-                    .get("customerMessage")
-                    .or(result.get("failureType"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("下载失败");
-
-                let is_license_error = purchase_required(error_msg);
+                let error_msg = extract_apple_failure_message(&result);
+                let is_license_error = purchase_result_requires_purchase(&result, &error_msg);
 
                 if is_license_error {
                     HttpResponse::BadRequest().json(serde_json::json!({
@@ -3602,8 +3716,7 @@ async fn get_download_url(
                         "error": error_msg
                     }))
                 } else {
-                    HttpResponse::BadRequest()
-                        .json(ApiResponse::<String>::error(error_msg.to_string()))
+                    HttpResponse::BadRequest().json(ApiResponse::<String>::error(error_msg))
                 }
             }
         }
@@ -3692,22 +3805,12 @@ async fn claim_app(req: web::Json<ClaimRequest>, data: web::Data<AppState>) -> i
                             ));
                         }
 
-                        let verify_error = verify_result
-                            .get("customerMessage")
-                            .or(verify_result.get("failureType"))
-                            .or(verify_result.get("message"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
+                        let verify_error = extract_apple_failure_message(&verify_result);
 
                         let retryable = {
                             let lowered = verify_error.to_lowercase();
-                            lowered.contains("license not found")
-                                || lowered.contains("not purchased")
+                            purchase_result_requires_purchase(&verify_result, &verify_error)
                                 || lowered.contains("not found")
-                                || verify_error.contains("未购买")
-                                || verify_error.contains("未领取")
                                 || verify_error.contains("未找到")
                         };
 
@@ -3825,28 +3928,30 @@ async fn get_purchase_status(
                 })));
             }
 
-            let error_msg = result
-                .get("customerMessage")
-                .or(result.get("failureType"))
-                .or(result.get("message"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("下载失败")
-                .to_string();
+            let error_msg = extract_apple_failure_message(&result);
+            let is_license_error = purchase_result_requires_purchase(&result, &error_msg);
+            let failure_error = purchase_result_failure_error(&result, &error_msg);
+            let requires_login = purchase_result_requires_login(&result, &error_msg);
 
-            let is_license_error = purchase_required(&error_msg);
-
-            // Update memory cache (not purchased, with TTL)
-            {
+            if is_license_error {
+                // Only cache definitive ownership verdicts; never poison cache for 5m on transient errors.
                 let mut cache = PURCHASE_CACHE.write().await;
                 evict_expired_purchase_cache_locked(&mut cache);
                 cache.insert(
                     (account_id.clone(), appid.clone()),
                     PurchaseCacheEntry {
                         purchased: false,
-                        needs_purchase: is_license_error,
-                        error: purchase_failure_error(&error_msg),
+                        needs_purchase: true,
+                        error: None,
                         cached_at: Instant::now(),
                     },
+                );
+            } else {
+                log::warn!(
+                    "Purchase status non-license failure for app {}: failureType={:?}, error={}",
+                    appid,
+                    result.get("failureType"),
+                    error_msg
                 );
             }
 
@@ -3854,14 +3959,17 @@ async fn get_purchase_status(
                 "purchased": false,
                 "needsPurchase": is_license_error,
                 "status": if is_license_error { "not_owned" } else { "unknown" },
-                "requiresLogin": purchase_requires_login(&error_msg),
-                "error": purchase_failure_error(&error_msg),
+                "requiresLogin": requires_login,
+                "error": failure_error,
             })))
         }
-        Err(e) => HttpResponse::InternalServerError().json(ApiResponse::<String>::error(format!(
-            "查询购买状态失败: {}",
-            e
-        ))),
+        Err(e) => {
+            log::warn!("Purchase status check failed for app {}: {}", appid, e);
+            HttpResponse::InternalServerError().json(ApiResponse::<String>::error(format!(
+                "查询购买状态失败: {}",
+                e
+            )))
+        }
     }
 }
 
@@ -3950,19 +4058,18 @@ async fn purchase_status_batch(
         ));
     }
 
-    // L3: Call Apple API for remaining apps concurrently
-    let apple_futures: Vec<_> = still_need_apple
-        .iter()
+    // L3: Call Apple API for remaining apps with bounded concurrency to avoid rate limits.
+    let apple_results: Vec<_> = futures::stream::iter(still_need_apple)
         .map(|appid| {
-            let appid = appid.clone();
-            async {
+            let account_store = account_store.clone();
+            async move {
                 let result = account_store.download_product(&appid, None).await;
                 (appid, result)
             }
         })
-        .collect();
-
-    let apple_results = futures::future::join_all(apple_futures).await;
+        .buffer_unordered(PURCHASE_STATUS_CHECK_CONCURRENCY)
+        .collect()
+        .await;
 
     // Process Apple results
     {
@@ -4001,36 +4108,47 @@ async fn purchase_status_batch(
                             }),
                         );
                     } else {
-                        let error_msg = result
-                            .get("customerMessage")
-                            .or(result.get("failureType"))
-                            .or(result.get("message"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("下载失败")
-                            .to_string();
-                        let is_license_error = purchase_required(&error_msg);
-                        cache.insert(
-                            (account_id.clone(), appid.clone()),
-                            PurchaseCacheEntry {
-                                purchased: false,
-                                needs_purchase: is_license_error,
-                                error: purchase_failure_error(&error_msg),
-                                cached_at: Instant::now(),
-                            },
-                        );
+                        let error_msg = extract_apple_failure_message(&result);
+                        let is_license_error =
+                            purchase_result_requires_purchase(&result, &error_msg);
+                        let failure_error = purchase_result_failure_error(&result, &error_msg);
+                        let requires_login = purchase_result_requires_login(&result, &error_msg);
+                        if is_license_error {
+                            cache.insert(
+                                (account_id.clone(), appid.clone()),
+                                PurchaseCacheEntry {
+                                    purchased: false,
+                                    needs_purchase: true,
+                                    error: None,
+                                    cached_at: Instant::now(),
+                                },
+                            );
+                        } else {
+                            log::warn!(
+                                "Batch purchase status non-license failure for app {}: failureType={:?}, error={}",
+                                appid,
+                                result.get("failureType"),
+                                error_msg
+                            );
+                        }
                         results.insert(
                             appid,
                             serde_json::json!({
                                 "purchased": false,
                                 "needsPurchase": is_license_error,
                                 "status": if is_license_error { "not_owned" } else { "unknown" },
-                                "requiresLogin": purchase_requires_login(&error_msg),
-                "error": purchase_failure_error(&error_msg),
+                                "requiresLogin": requires_login,
+                                "error": failure_error,
                             }),
                         );
                     }
                 }
                 Err(e) => {
+                    log::warn!(
+                        "Batch purchase status check failed for app {}: {}",
+                        appid,
+                        e
+                    );
                     results.insert(
                         appid,
                         serde_json::json!({
@@ -4107,26 +4225,20 @@ async fn confirm_purchase(
                 })));
             }
 
-            let error_msg = result
-                .get("customerMessage")
-                .or(result.get("failureType"))
-                .or(result.get("message"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("下载失败")
-                .to_string();
+            let error_msg = extract_apple_failure_message(&result);
+            let is_license_error = purchase_result_requires_purchase(&result, &error_msg);
+            let failure_error = purchase_result_failure_error(&result, &error_msg);
+            let requires_login = purchase_result_requires_login(&result, &error_msg);
 
-            let is_license_error = purchase_required(&error_msg);
-
-            // Update memory cache even for not-purchased result
-            {
+            if is_license_error {
                 let mut cache = PURCHASE_CACHE.write().await;
                 evict_expired_purchase_cache_locked(&mut cache);
                 cache.insert(
                     (account_id.clone(), req.appid.clone()),
                     PurchaseCacheEntry {
                         purchased: false,
-                        needs_purchase: is_license_error,
-                        error: purchase_failure_error(&error_msg),
+                        needs_purchase: true,
+                        error: None,
                         cached_at: Instant::now(),
                     },
                 );
@@ -4136,8 +4248,8 @@ async fn confirm_purchase(
                 "purchased": false,
                 "needsPurchase": is_license_error,
                 "status": if is_license_error { "not_owned" } else { "unknown" },
-                "requiresLogin": purchase_requires_login(&error_msg),
-                "error": purchase_failure_error(&error_msg),
+                "requiresLogin": requires_login,
+                "error": failure_error,
                 "message": "未检测到购买记录，请确认购买已完成",
             })))
         }
