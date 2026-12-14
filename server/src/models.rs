@@ -204,6 +204,20 @@ pub struct DownloadRecordView {
     pub inspection: Option<IpaInspection>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDAVUploadStatus {
+    pub status: String,
+    pub uploaded_bytes: u64,
+    pub total_bytes: u64,
+    pub progress: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub updated_at: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpaArtifactView {
@@ -229,6 +243,8 @@ pub struct IpaArtifactView {
     pub ota_installable: bool,
     pub install_method: String,
     pub inspection: Option<IpaInspection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webdav_upload: Option<WebDAVUploadStatus>,
 }
 
 #[derive(Serialize)]

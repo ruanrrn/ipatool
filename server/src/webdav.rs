@@ -54,26 +54,50 @@ impl WebDAVTarget {
         req
     }
 
-    /// 拼接最终上传 URL：base_url + remote_path + filename
-    fn file_url(&self, filename: &str) -> String {
-        let base = self.url.trim_end_matches('/');
+    fn build_url(&self, extra_segment: Option<&str>) -> String {
+        if let Ok(mut parsed) = reqwest::Url::parse(self.url.trim()) {
+            if let Ok(mut segments) = parsed.path_segments_mut() {
+                segments.pop_if_empty();
+                for seg in self.remote_path.split('/').filter(|s| !s.is_empty()) {
+                    segments.push(seg);
+                }
+                if let Some(filename) = extra_segment {
+                    segments.push(filename);
+                }
+            }
+            return parsed.to_string();
+        }
+
+        let base = self.url.trim().trim_end_matches('/');
         let remote = self.remote_path.trim_matches('/');
-        if remote.is_empty() {
-            format!("{}/{}", base, filename)
-        } else {
-            format!("{}/{}/{}", base, remote, filename)
+        match (remote.is_empty(), extra_segment) {
+            (true, None) => base.to_string(),
+            (true, Some(filename)) => format!("{}/{}", base, filename),
+            (false, None) => format!("{}/{}", base, remote),
+            (false, Some(filename)) => format!("{}/{}/{}", base, remote, filename),
         }
     }
 
-    fn dir_url(&self) -> String {
-        let base = self.url.trim_end_matches('/');
-        let remote = self.remote_path.trim_matches('/');
-        if remote.is_empty() {
-            base.to_string()
-        } else {
-            format!("{}/{}", base, remote)
-        }
+    /// 拼接最终上传 URL：base_url + remote_path + filename（逐段安全编码中文与特殊字符）
+    fn file_url(&self, filename: &str) -> String {
+        self.build_url(Some(filename))
     }
+
+    fn dir_url(&self) -> String {
+        self.build_url(None)
+    }
+}
+
+/// 移除 URL 中可能嵌入的 userinfo，避免凭据进入日志或前端响应。
+pub fn sanitize_url_for_display(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        return parsed.to_string();
+    }
+    raw.to_string()
 }
 
 /// WebDAV 上传错误。
@@ -180,8 +204,20 @@ fn remote_filename(local_path: &Path) -> Result<String, WebDAVError> {
 
 /// 上传本地文件到 WebDAV。
 /// 自动创建目标目录（MKCOL），然后 PUT 文件。
-/// 返回上传后的完整 URL。
+/// 返回上传后的完整 URL（不含凭据）。
 pub async fn upload_file(target: &WebDAVTarget, local_path: &Path) -> Result<String, WebDAVError> {
+    upload_file_with_progress(target, local_path, |_, _| {}).await
+}
+
+/// 上传本地文件到 WebDAV，并按分块流式上报 `(uploaded_bytes, total_bytes)` 进度。
+pub async fn upload_file_with_progress<F>(
+    target: &WebDAVTarget,
+    local_path: &Path,
+    on_progress: F,
+) -> Result<String, WebDAVError>
+where
+    F: Fn(u64, u64) + Send + Sync + 'static,
+{
     let filename = remote_filename(local_path)?;
 
     // 1. 确保目标目录存在（MKCOL，已存在不报错）
@@ -197,7 +233,7 @@ pub async fn upload_file(target: &WebDAVTarget, local_path: &Path) -> Result<Str
             if s != 201 && s != 405 && s != 301 && s != 200 {
                 log::warn!(
                     "[webdav] MKCOL {} returned status {}, continuing with PUT",
-                    dir_url,
+                    sanitize_url_for_display(&dir_url),
                     s
                 );
             }
@@ -213,23 +249,34 @@ pub async fn upload_file(target: &WebDAVTarget, local_path: &Path) -> Result<Str
         .await
         .map_err(|e| WebDAVError(format!("无法获取文件信息: {}", e)))?;
     let file_size = metadata.len();
-    let body_stream = futures_util::stream::try_unfold(file, |mut file| async move {
-        let mut buffer = vec![0u8; UPLOAD_READ_CHUNK];
-        let read = file.read(&mut buffer).await?;
-        if read == 0 {
-            return Ok::<_, std::io::Error>(None);
-        }
-        buffer.truncate(read);
-        Ok(Some((bytes::Bytes::from(buffer), file)))
-    });
+    on_progress(0, file_size);
+
+    let body_stream = futures_util::stream::try_unfold(
+        (file, 0u64, on_progress),
+        move |(mut file, uploaded, on_progress)| async move {
+            let mut buffer = vec![0u8; UPLOAD_READ_CHUNK];
+            let read = file.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            buffer.truncate(read);
+            let next_uploaded = uploaded.saturating_add(read as u64);
+            on_progress(next_uploaded, file_size);
+            Ok(Some((
+                bytes::Bytes::from(buffer),
+                (file, next_uploaded, on_progress),
+            )))
+        },
+    );
 
     // 3. PUT 上传
     let file_url = target.file_url(&filename);
+    let display_url = sanitize_url_for_display(&file_url);
     log::info!(
         "[webdav] uploading {} ({} bytes) -> {}",
         filename,
         file_size,
-        file_url
+        display_url
     );
 
     let resp = target
@@ -245,8 +292,8 @@ pub async fn upload_file(target: &WebDAVTarget, local_path: &Path) -> Result<Str
     let status = resp.status().as_u16();
     // 200, 201, 204 = 成功
     if status == 200 || status == 201 || status == 204 {
-        log::info!("[webdav] upload complete: {} -> {}", filename, file_url);
-        return Ok(file_url);
+        log::info!("[webdav] upload complete: {} -> {}", filename, display_url);
+        return Ok(display_url);
     }
 
     if status == 401 || status == 403 {
@@ -740,5 +787,94 @@ mod tests {
         assert!(headers.starts_with("put "));
         assert!(!headers.contains("transfer-encoding: chunked"));
         assert_eq!(body, content);
+    }
+
+    #[test]
+    fn url_builder_encodes_unicode_and_special_path_segments() {
+        let target = WebDAVTarget {
+            url: "http://192.168.2.12:5244/dav/".to_string(),
+            username: String::new(),
+            password: String::new(),
+            remote_path: "/Hubu/Save/IOS/商店app备份/dir #1".to_string(),
+        };
+        assert_eq!(
+            target.dir_url(),
+            "http://192.168.2.12:5244/dav/Hubu/Save/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/dir%20%231"
+        );
+        assert_eq!(
+            target.file_url("iSH-1.3.2@app.ish.iSH.ipa"),
+            "http://192.168.2.12:5244/dav/Hubu/Save/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/dir%20%231/iSH-1.3.2@app.ish.iSH.ipa"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://user:secret@dav.example.com/ipa/app.ipa"),
+            "https://dav.example.com/ipa/app.ipa"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_reports_monotonic_progress() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let content = vec![42u8; UPLOAD_READ_CHUNK + 4096];
+        let path =
+            std::env::temp_dir().join(format!("webdav-upload-progress-{}.ipa", std::process::id()));
+        std::fs::write(&path, &content).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 64 * 1024];
+            let header_end = loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                received.extend_from_slice(&buffer[..read]);
+                if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&received[..header_end]).to_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap();
+            while received.len() < header_end + length {
+                let read = socket.read(&mut buffer).await.unwrap();
+                received.extend_from_slice(&buffer[..read]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let events = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let events_cb = Arc::clone(&events);
+        let target = WebDAVTarget {
+            url: format!("http://{}", address),
+            username: String::new(),
+            password: String::new(),
+            remote_path: "/".to_string(),
+        };
+        upload_file_with_progress(&target, &path, move |uploaded, total| {
+            events_cb.lock().unwrap().push((uploaded, total));
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.first().copied(), Some((0, content.len() as u64)));
+        assert_eq!(
+            recorded.last().copied(),
+            Some((content.len() as u64, content.len() as u64))
+        );
+        assert!(recorded.len() >= 3);
+        assert!(recorded.windows(2).all(|w| w[0].0 <= w[1].0));
     }
 }

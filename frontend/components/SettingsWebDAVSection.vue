@@ -26,7 +26,7 @@
         </button>
       </div>
       <div class="webdav__desc">
-        开启后，每次下载完成自动把 IPA 上传到指定的 WebDAV 目录。密码只保存在后端，前端不回显明文。
+        开启后，每次下载完成自动把 IPA 上传到指定的 WebDAV 目录；配置服务器后也可在「队列 → 已完成」手动上传本地 IPA。密码只保存在后端，前端不回显明文。
       </div>
 
       <!-- Config Fields -->
