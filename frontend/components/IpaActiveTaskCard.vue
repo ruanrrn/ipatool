@@ -1,95 +1,127 @@
 <template>
-  <div class="queue-item">
-    <!-- Icon -->
-    <AppArtwork
-      :src="task.artworkUrl"
-      :alt="task.appName"
-      :label="task.appName"
-      class="queue-item__icon"
-    />
+  <div class="task-row">
+    <div class="task-row__main">
+      <AppArtwork
+        :src="task.artworkUrl"
+        :alt="task.appName"
+        :label="task.appName"
+        class="task-row__icon"
+      />
 
-    <!-- Info -->
-    <div class="queue-item__info">
-      <div class="queue-item__name">
-        {{ task.appName }}
-      </div>
-      <div class="queue-item__meta">
-        <span>版本 {{ task.version || '未知' }}</span>
-        <span>{{ task.accountEmail || task.account?.email || '未知账号' }}</span>
-      </div>
+      <div class="task-row__body">
+        <div class="task-row__top">
+          <span class="task-row__name">{{ task.appName || '下载任务' }}</span>
+          <span
+            v-if="task.status !== 'failed' && task.progress !== undefined"
+            class="task-row__pct font-mono"
+          >
+            {{ task.progress }}%
+          </span>
+        </div>
 
-      <!-- Progress -->
-      <div
-        v-if="task.status !== 'failed' && task.progress !== undefined"
-        class="queue-item__progress"
-      >
-        <ProgressBar
-          :percent="task.progress"
-          :color="task.stage === 'signing' ? 'var(--color-warning)' : 'var(--color-primary)'"
-          size="default"
-        />
-        <div class="queue-item__progress-info">
-          <span>{{ localizeProgressStage(task.stage || '下载中') }} {{ task.progress }}%</span>
-          <span v-if="task.fileSize">{{ formatFileSize(task.fileSize) }}</span>
+        <div class="task-row__meta font-mono">
+          <span>v{{ task.version || '未知' }}</span>
+          <span v-if="task.accountEmail || task.account?.email">· {{ task.accountEmail || task.account?.email }}</span>
+          <span v-if="task.fileSize">· {{ formatFileSize(task.fileSize) }}</span>
+        </div>
+
+        <!-- Progress Track -->
+        <div
+          v-if="task.status !== 'failed' && task.progress !== undefined"
+          class="task-row__progress"
+        >
+          <div class="task-track">
+            <div
+              class="task-track__fill"
+              :class="{ 'is-warn': task.stage === 'signing' }"
+              :style="{ width: `${Math.min(100, Math.max(0, Number(task.progress || 0)))}%` }"
+            />
+          </div>
+          <div class="task-row__stage">
+            {{ localizeProgressStage(task.stage || '下载中') }}
+          </div>
+        </div>
+
+        <!-- Failed State with Expandable Monospace Log (Opus 5.5 §3) -->
+        <div
+          v-if="task.error || task.status === 'failed'"
+          class="task-row__error-wrap"
+        >
+          <div class="task-row__error">
+            {{ task.error || '下载失败' }}
+          </div>
+          <button
+            type="button"
+            class="task-log-toggle"
+            @click="showLogs = !showLogs"
+          >
+            {{ showLogs ? '隐藏日志' : '显示日志' }}
+          </button>
         </div>
       </div>
 
-      <!-- Error -->
-      <div
-        v-if="task.error"
-        class="queue-item__error"
-      >
-        {{ task.error }}
+      <div class="task-row__actions">
+        <button
+          v-if="task.status !== 'failed'"
+          type="button"
+          class="task-icon-btn"
+          :title="paused ? '继续任务' : '暂停任务'"
+          @click="emit('toggle-pause', task.id)"
+        >
+          <SvgIcon
+            class="h-3.5 w-3.5"
+            :icon="paused ? playIcon : pauseIcon"
+          />
+        </button>
+        <button
+          type="button"
+          class="task-icon-btn"
+          title="从列表移除"
+          @click="emit('remove', task.id)"
+        >
+          <SvgIcon
+            class="h-3.5 w-3.5"
+            :icon="closeIcon"
+          />
+        </button>
       </div>
     </div>
 
-    <!-- Actions -->
-    <div class="queue-item__actions">
-      <button
-        class="q-btn q-btn--pause"
-        :title="paused ? '继续任务' : '暂停任务'"
-        @click="emit('toggle-pause', task.id)"
-      >
-        <SvgIcon
-          v-if="!paused"
-          class="h-[14px] w-[14px]"
-          :icon="pauseIcon"
-        />
-        <SvgIcon
-          v-else
-          class="h-[14px] w-[14px]"
-          :icon="playIcon"
-        />
-      </button>
-      <button
-        class="q-btn"
-        title="从列表移除"
-        @click="emit('remove', task.id)"
-      >
-        <SvgIcon
-          class="h-[14px] w-[14px]"
-          :icon="closeIcon"
-        />
-      </button>
-    </div>
+    <pre
+      v-if="showLogs && (task.error || task.status === 'failed')"
+      class="task-log-pre font-mono"
+    >{{ diagnosticLog }}</pre>
   </div>
 </template>
 
 <script setup>
+import { computed, ref } from 'vue'
 import AppArtwork from './AppArtwork.vue'
-import ProgressBar from './ProgressBar.vue'
 import SvgIcon from './SvgIcon.vue'
 import { localizeProgressStage } from '../composables/useDownload.js'
 import pauseIcon from '../assets/icons/pause-fill.svg?raw'
 import playIcon from '../assets/icons/play-fill.svg?raw'
 import closeIcon from '../assets/icons/close.svg?raw'
 
-defineProps({
+const props = defineProps({
   task: { type: Object, required: true },
   paused: { type: Boolean, default: false }
 })
 
 const emit = defineEmits(['toggle-pause', 'remove'])
+
+const showLogs = ref(false)
+
+const diagnosticLog = computed(() => {
+  const t = props.task || {}
+  return [
+    `task_id: ${t.id || '-'}`,
+    `status: ${t.status || 'failed'} | stage: ${t.stage || '-'}`,
+    `app: ${t.appName || '-'} (v${t.version || '-'})`,
+    `account: ${t.accountEmail || t.account?.email || '-'}`,
+    `error: ${t.error || 'unknown error'}`
+  ].join('\n')
+})
 
 const formatFileSize = (bytes) => {
   if (!bytes) return '未知'
@@ -102,144 +134,158 @@ const formatFileSize = (bytes) => {
 </script>
 
 <style scoped>
-/* Queue Item */
-.queue-item {
- display: flex;
- align-items: center;
- gap: 12px;
- padding: 12px;
- background: var(--color-surface);
- border: 1px solid var(--color-border);
- border-radius: var(--radius-xl);
- transition: opacity 0.2s ease;
-}
-.queue-item:active {
- opacity: 0.8;
-}
-.dark .queue-item {
- background: var(--color-surface);
- border-color: var(--color-surface-muted);
+.task-row {
+  padding: 12px 14px;
+  position: relative;
 }
 
-/* Icon container — override AppArtwork sizing */
-.queue-item__icon {
+.task-row + .task-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 70px;
+  right: 0;
+  height: 0.5px;
+  background: var(--separator-hairline);
+}
+
+.task-row__main {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.task-row__icon {
   width: 44px !important;
   height: 44px !important;
-  border-radius: var(--radius-lg) !important;
+  border-radius: 10px !important;
   flex-shrink: 0;
 }
 
-/* Info area */
-.queue-item__info {
+.task-row__body {
   flex: 1;
   min-width: 0;
 }
 
-.queue-item__name {
- font-size: var(--font-size-body);
- font-weight: 600;
- color: var(--color-text);
- white-space: nowrap;
- overflow: hidden;
- text-overflow: ellipsis;
-}
-.dark .queue-item__name {
- color: var(--color-text);
-}
-
-.queue-item__meta {
- display: flex;
- gap: 10px;
- font-size: var(--font-size-micro);
- color: var(--color-text-muted);
- margin-top: 2px;
-}
-.dark .queue-item__meta {
- color: var(--color-text-muted);
-}
-
-/* Progress area */
-.queue-item__progress {
- margin-top: 6px;
-}
-
-.queue-item__progress-info {
- display: flex;
- justify-content: space-between;
- font-size: var(--font-size-nano);
- color: var(--color-text-muted);
- margin-top: 3px;
-}
-.dark .queue-item__progress-info {
- color: var(--color-text-muted);
-}
-
-/* Error text */
-.queue-item__error {
- font-size: var(--font-size-micro);
- color: var(--color-danger);
- margin-top: 4px;
-}
-
-/* Actions */
-.queue-item__actions {
+.task-row__top {
   display: flex;
-  gap: 4px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.task-row__name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--label-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-row__pct {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-ink);
   flex-shrink: 0;
 }
 
-/* Action button base */
-.q-btn {
- width: 32px;
- height: 32px;
- border-radius: var(--radius-base);
- border: 1px solid var(--color-border);
- background: var(--color-surface);
- color: var(--color-text-muted);
- font-size: var(--font-size-body);
- display: flex;
- align-items: center;
- justify-content: center;
- cursor: pointer;
- transition: all 0.2s ease;
- -webkit-tap-highlight-color: transparent;
- touch-action: manipulation;
- user-select: none;
- -webkit-user-select: none;
- padding: 0;
- position: relative;
+.task-row__meta {
+  font-size: 11.5px;
+  color: var(--label-2);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-@media (pointer: coarse) {
-  .q-btn::before {
-    content: '';
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    min-width: 44px;
-    min-height: 44px;
-    width: 100%;
-    height: 100%;
-  }
-}
-.dark .q-btn {
- background: var(--color-surface);
- border-color: var(--color-surface-muted);
- color: var(--color-text-muted);
-}
-.q-btn:active {
-  opacity: 0.7;
+.task-row__progress {
+  margin-top: 7px;
 }
 
-.q-btn--pause {
-  color: var(--color-warning);
-  border-color: var(--color-warning-border);
-  background: var(--color-warning-bg);
+.task-track {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--fill-3);
+  overflow: hidden;
 }
-.dark .q-btn--pause {
-  color: var(--color-warning);
-  border-color: rgba(var(--rgb-amber), 0.5);
-  background: rgba(var(--rgb-amber), 0.1);
+
+.task-track__fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.task-track__fill.is-warn {
+  background: var(--warning);
+}
+
+.task-row__stage {
+  font-size: 11px;
+  color: var(--label-3);
+  margin-top: 4px;
+}
+
+.task-row__error-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 5px;
+}
+
+.task-row__error {
+  font-size: 12px;
+  color: var(--danger-ink);
+  min-width: 0;
+  flex: 1;
+}
+
+.task-log-toggle {
+  border: none;
+  background: var(--fill-3);
+  color: var(--label-2);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.task-log-pre {
+  margin-top: 9px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: var(--bg-surface-2);
+  color: var(--label-2);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.task-row__actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.task-icon-btn {
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: var(--r-pill);
+  background: var(--fill-3);
+  color: var(--label-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.task-icon-btn:active {
+  background: var(--fill-2);
 }
 </style>

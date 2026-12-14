@@ -25,7 +25,7 @@
     />
 
     <template v-else>
-      <div class="mx-auto h-full max-w-[960px] overflow-hidden">
+      <div class="app-shell">
         <TabLayout
           @app-selected="handleAppSelected"
           @download-started="handleDownloadStarted"
@@ -167,11 +167,9 @@ const handleClearQueue = () => appStore.clearQueue()
 const handleAccountsUpdated = () => appStore.triggerAccountsUpdate()
 
 onMounted(() => {
-  // Apply saved accent color
+  // Apply saved accent preset (migrates legacy hex values cleanly)
   const savedAccentColor = localStorage.getItem(STORAGE_KEYS.ACCENT_COLOR)
-  if (savedAccentColor) {
-    applyAccentColor(savedAccentColor)
-  }
+  applyAccentColor(savedAccentColor || 'blue')
   lockRootViewport()
   // If savedAppearance === 'light', useDark already loaded isDark=false, no action needed
   checkAuth()
@@ -202,6 +200,14 @@ onUnmounted(() => {
 }
 
 #app {
- isolation: isolate;
+  isolation: isolate;
+  background: var(--bg-canvas);
+  color: var(--label-1);
+}
+
+.app-shell {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
 }
 </style>

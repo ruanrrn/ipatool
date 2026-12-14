@@ -1,8 +1,8 @@
 <template>
-  <div class="appearance-page">
-    <!-- Top Nav Bar -->
+  <div class="ap-page">
     <div class="ap-nav">
       <button
+        type="button"
         class="ap-nav__back"
         @click="emit('back')"
       >
@@ -10,125 +10,132 @@
           class="ap-nav__back-icon"
           :icon="arrowLeftIcon"
         />
-        返回
+        <span>设置</span>
       </button>
       <div class="ap-nav__title">
-        外观
+        外观与主题色
       </div>
       <div class="ap-nav__spacer" />
     </div>
 
-    <!-- Body -->
     <div class="ap-body">
-      <!-- Dark mode section -->
-      <div class="ap-section">
-        <div class="ap-section__title">
-          深色模式
-        </div>
-        <div class="ap-card">
-          <div
-            v-for="mode in darkModes"
-            :key="mode.value"
-            :class="['ap-option', { 'ap-option--selected': darkMode === mode.value }]"
-            @click="setDarkMode(mode.value)"
-          >
-            <div :class="['ap-radio', { 'ap-radio--selected': darkMode === mode.value }]" />
-            <div class="ap-option__info">
-              <div class="ap-option__label">
-                {{ mode.label }}
-              </div>
-              <div class="ap-option__desc">
-                {{ mode.desc }}
-              </div>
-            </div>
+      <div class="ap-inner">
+        <!-- Theme Mode Cards -->
+        <section class="ap-section">
+          <div class="aplus-section-title">
+            外观模式
           </div>
-        </div>
-      </div>
-
-      <!-- Accent color section -->
-      <div class="ap-section">
-        <div class="ap-section__title">
-          主题色
-        </div>
-        <div class="color-swatches">
-          <div
-            v-for="color in accentColors"
-            :key="color.value"
-            :class="['color-swatch', { 'color-swatch--active': accentColor === color.value }]"
-            :style="{ background: color.value }"
-            @click="setAccentColor(color.value)"
-          >
-            {{ accentColor === color.value ? '✓' : '' }}
-          </div>
-        </div>
-      </div>
-
-      <!-- Preview section -->
-      <div class="ap-section">
-        <div class="ap-section__title">
-          预览效果
-        </div>
-        <div class="ap-preview-card">
-          <div class="ap-preview-item">
-            <div
-              class="ap-preview-icon"
-              :style="{ background: accentColor }"
+          <div class="ap-mode-grid">
+            <button
+              v-for="mode in darkModes"
+              :key="mode.value"
+              type="button"
+              :class="['ap-mode-card', { 'is-selected': darkMode === mode.value }]"
+              @click="setDarkMode(mode.value)"
             >
-              📥
-            </div>
-            <div class="ap-preview-info">
-              <div class="ap-preview-name">
-                微信
+              <div
+                class="ap-mode-thumb"
+                :class="`ap-mode-thumb--${mode.value}`"
+              >
+                <span class="ap-mode-thumb__bar" />
+                <span class="ap-mode-thumb__card" />
               </div>
-              <div class="ap-preview-detail">
-                v8.0.43 · 下载中 67%
-              </div>
-            </div>
+              <span class="ap-mode-label">{{ mode.label }}</span>
+            </button>
           </div>
-        </div>
-        <div class="ap-preview-card">
-          <div class="ap-preview-item">
-            <div class="ap-preview-icon ap-preview-icon--muted">
-              🌙
-            </div>
-            <div class="ap-preview-info">
-              <div class="ap-preview-name">
-                深色模式
-              </div>
-              <div class="ap-preview-detail">
-                {{ darkModeLabel }}
-              </div>
-            </div>
-            <div :class="['ap-toggle', { 'ap-toggle--on': darkMode === 'dark' }]">
-              <div class="ap-toggle__thumb" />
-            </div>
-          </div>
-        </div>
-      </div>
+        </section>
 
-      <div style="height: 40px;" />
+        <!-- Accent Color Swatches (WCAG AA paired, zero hardcoded hex) -->
+        <section class="ap-section">
+          <div class="aplus-section-title">
+            <span>主题色</span>
+            <span class="ap-section-hint">状态色独立，避免与删除/警告撞色</span>
+          </div>
+          <div class="aplus-group ap-swatches-card">
+            <div class="ap-swatches">
+              <button
+                v-for="preset in ACCENT_PRESETS"
+                :key="preset.id"
+                type="button"
+                class="ap-swatch-item"
+                :aria-label="preset.label"
+                :aria-pressed="accentPreset === preset.id"
+                @click="setAccentPreset(preset.id)"
+              >
+                <span
+                  :class="['ap-swatch-circle', { 'is-active': accentPreset === preset.id }]"
+                  :style="{ background: preset.swatchVar }"
+                >
+                  <SvgIcon
+                    v-if="accentPreset === preset.id"
+                    class="ap-swatch-check"
+                    :icon="checkIcon"
+                  />
+                </span>
+                <span class="ap-swatch-name">{{ preset.label }}</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Live Contrast Preview -->
+        <section class="ap-section">
+          <div class="aplus-section-title">
+            实时对比度预览
+          </div>
+          <div class="aplus-group ap-preview">
+            <div class="ap-preview__row">
+              <div class="ap-preview__info">
+                <div class="ap-preview__title">
+                  小字链接与操作文字
+                </div>
+                <div class="ap-preview__sub">
+                  自动匹配高对比度 --accent-ink（{{ darkModeLabel }}）
+                </div>
+              </div>
+              <span class="ap-preview__link">查看版本</span>
+            </div>
+            <div class="ap-preview__row">
+              <div class="ap-preview__info">
+                <div class="ap-preview__title">
+                  主操作按钮
+                </div>
+                <div class="ap-preview__sub">
+                  按钮字色自动适配 --on-accent
+                </div>
+              </div>
+              <button
+                type="button"
+                class="ap-preview__cta"
+              >
+                安装
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
+import { computed, onMounted, ref } from 'vue'
 import SvgIcon from './SvgIcon.vue'
 import arrowLeftIcon from '../assets/icons/arrow-left.svg?raw'
-import { ref, computed, onMounted } from 'vue'
+import checkIcon from '../assets/icons/check.svg?raw'
 import { useDark } from '../composables/useDark'
-import { applyAccentColor } from '../utils/theme'
+import { ACCENT_PRESETS, applyAccentColor, normalizeAccentPreset } from '../utils/theme'
 import { STORAGE_KEYS } from '../utils/storage.js'
 import { Toast } from './MobileToast.vue'
 
 const emit = defineEmits(['back'])
 
-// Dark mode: 'system' | 'light' | 'dark'
 const { darkMode, setDarkMode: applyDarkModePreference } = useDark()
 
 const darkModes = [
-  { value: 'system', label: '跟随系统', desc: '自动切换浅色 / 深色' },
-  { value: 'light', label: '浅色模式', desc: '始终使用浅色背景' },
-  { value: 'dark', label: '深色模式', desc: '始终使用深色背景' }
+  { value: 'system', label: '跟随系统' },
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' }
 ]
 
 const darkModeLabel = computed(() => {
@@ -136,319 +143,283 @@ const darkModeLabel = computed(() => {
   return found ? found.label : '跟随系统'
 })
 
-// Accent color
-const accentColor = ref('#10a37f') // color-literal-ok: default accent value
+const accentPreset = ref('blue')
 
-const accentColors = [
-  { value: '#10a37f', label: '绿' }, /* color-literal-ok: user-selectable accent value */
-  { value: '#3b82f6', label: '蓝' }, /* color-literal-ok: user-selectable accent value */
-  { value: '#8b5cf6', label: '紫' }, /* color-literal-ok: user-selectable accent value */
-  { value: '#f59e0b', label: '琥珀' }, /* color-literal-ok: user-selectable accent value */
-  { value: '#ef4444', label: '红' }, /* color-literal-ok: user-selectable accent value */
-  { value: '#0d0d0d', label: '黑' } /* color-literal-ok: user-selectable accent value */
-]
-
-// Load saved preferences
 onMounted(() => {
-  const savedAccent = localStorage.getItem(STORAGE_KEYS.ACCENT_COLOR)
-  if (savedAccent) {
-    accentColor.value = savedAccent
-    applyAccentColor(savedAccent)
-  }
+  const saved = localStorage.getItem(STORAGE_KEYS.ACCENT_COLOR)
+  accentPreset.value = applyAccentColor(saved || 'blue')
 })
 
 function setDarkMode(mode) {
   applyDarkModePreference(mode)
 }
 
-function setAccentColor(color) {
-  accentColor.value = color
-  localStorage.setItem(STORAGE_KEYS.ACCENT_COLOR, color)
-  applyAccentColor(color)
+function setAccentPreset(id) {
+  const normalized = normalizeAccentPreset(id)
+  accentPreset.value = normalized
+  localStorage.setItem(STORAGE_KEYS.ACCENT_COLOR, normalized)
+  applyAccentColor(normalized)
   Toast.success('主题色已更新')
 }
-
 </script>
 
 <style scoped>
-.appearance-page {
+.ap-page {
   display: flex;
   flex-direction: column;
-  min-height: 100svh;
-  min-height: 100dvh;
-  background: var(--color-bg-page);
-}
-.dark .appearance-page {
-  background: var(--color-bg-page);
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-canvas);
 }
 
-/* Nav bar */
 .ap-nav {
   position: sticky;
   top: 0;
   z-index: 10;
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: calc(56px + env(safe-area-inset-top, 0px));
-  margin: 0 calc(var(--space-5) * -1) 20px;
-  padding: env(safe-area-inset-top, 0px) var(--space-5) 0;
-  background: var(--color-bg-white);
-  border-bottom: 1px solid var(--color-border-light);
+  justify-content: space-between;
+  min-height: calc(50px + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 16px 0;
+  background: var(--material-bar);
+  -webkit-backdrop-filter: var(--blur-bar);
+  backdrop-filter: var(--blur-bar);
+  border-bottom: 0.5px solid var(--separator-hairline);
   flex-shrink: 0;
-}
-.dark .ap-nav {
-  background: var(--color-surface);
-  border-bottom-color: var(--color-border);
 }
 
 .ap-nav__back {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  min-width: 64px;
+  height: 44px;
   border: none;
   background: transparent;
   padding: 0;
   font-size: 15px;
   font-weight: 500;
-  color: var(--color-primary);
+  color: var(--accent-ink);
   cursor: pointer;
 }
 
 .ap-nav__back-icon {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
 }
 
 .ap-nav__title {
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 600;
-  color: var(--color-text);
+  color: var(--label-1);
 }
-.dark .ap-nav__title {
-  color: var(--color-text);
-}
+
 .ap-nav__spacer {
-  flex: 1;
+  min-width: 64px;
 }
 
-
-/* Body */
 .ap-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  padding: 18px 16px 40px;
 }
 
-/* Section */
-.ap-section {
-  padding: var(--space-5) var(--space-5) 0;
-}
-.ap-section__title {
-  font-size: var(--font-size-caption);
-  font-weight: 500;
-  color: var(--color-text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  margin-bottom: 6px;
-}
-.dark .ap-section__title {
-  color: var(--color-text-muted);
+.ap-inner {
+  max-width: 640px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
 }
 
-/* Card */
-.ap-card {
-  background: var(--color-surface-muted);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-xl);
+.ap-section-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--label-3);
+}
+
+.ap-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.ap-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 10px;
+  border-radius: var(--r-lg);
+  border: 1.5px solid transparent;
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-ios);
+}
+
+.ap-mode-card:active {
+  transform: scale(0.97);
+}
+
+.ap-mode-card.is-selected {
+  border-color: var(--accent);
+}
+
+.ap-mode-thumb {
+  width: 100%;
+  height: 48px;
+  border-radius: 9px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border: 0.5px solid var(--separator-hairline);
   overflow: hidden;
 }
-.dark .ap-card {
-  background: var(--color-surface);
-  border-color: var(--color-surface-muted);
+
+.ap-mode-thumb--light {
+  background: var(--preview-light-canvas);
 }
 
-/* Option row */
-.ap-option {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 16px;
-  min-height: var(--size-control-lg);
-  cursor: pointer;
-  transition: background 0.15s ease;
-  border-bottom: 1px solid var(--color-border);
-  -webkit-tap-highlight-color: transparent;
-}
-.ap-option:last-child {
-  border-bottom: none;
-}
-.ap-option:active {
-  background: var(--color-bg-surface-hover);
-}
-.dark .ap-option {
-  border-bottom-color: var(--color-surface-muted);
-}
-.dark .ap-option:active {
-  background: var(--color-surface-muted);
+.ap-mode-thumb--dark {
+  background: var(--preview-dark-canvas);
 }
 
-/* Radio */
-.ap-radio {
-  width: 18px;
-  height: 18px;
-  border-radius: var(--radius-full);
-  border: 2px solid var(--color-border-divider);
-  flex-shrink: 0;
-  transition: border-color 0.2s ease;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.ap-radio--selected {
-  border-color: var(--color-primary);
-}
-.ap-radio--selected::after {
-  content: '';
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-full);
-  background: var(--color-primary);
+.ap-mode-thumb--system {
+  background: linear-gradient(135deg, var(--preview-light-canvas) 50%, var(--preview-dark-canvas) 50%);
 }
 
-/* Option info */
-.ap-option__info {
+.ap-mode-thumb__bar {
+  width: 45%;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--accent);
+  opacity: 0.9;
+}
+
+.ap-mode-thumb__card {
+  flex: 1;
+  border-radius: 5px;
+  background: var(--preview-light-surface);
+  opacity: 0.92;
+}
+
+.ap-mode-thumb--dark .ap-mode-thumb__card {
+  background: var(--preview-dark-surface);
+}
+
+.ap-mode-thumb--system .ap-mode-thumb__card {
+  background: linear-gradient(135deg, var(--preview-light-surface) 50%, var(--preview-dark-surface) 50%);
+}
+
+.ap-mode-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--label-1);
+}
+
+.ap-swatches-card {
+  padding: 16px 12px;
+}
+
+.ap-swatches {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 8px;
+}
+
+.ap-swatch-item {
+  border: none;
+  background: transparent;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-}
-.ap-option__label {
-  font-size: var(--font-size-section);
-  font-weight: 500;
-  color: var(--color-text);
-}
-.dark .ap-option__label {
-  color: var(--color-text);
-}
-.ap-option__desc {
-  font-size: var(--font-size-caption);
-  color: var(--color-text-muted);
-}
-.dark .ap-option__desc {
-  color: var(--color-text-muted);
+  align-items: center;
+  gap: 7px;
+  padding: 4px 0;
+  cursor: pointer;
 }
 
-/* Color swatches */
-.color-swatches {
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
+.ap-swatch-circle {
+  width: 38px;
+  height: 38px;
+  border-radius: var(--r-pill);
+  display: grid;
+  place-items: center;
+  color: var(--color-white);
+  transition: transform var(--dur-fast) var(--ease-ios), box-shadow var(--dur-fast) var(--ease-out);
 }
-.color-swatch {
-  width: 44px;
-  height: 44px;
-  border-radius: var(--radius-lg);
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 18px;
-  color: var(--color-text-inverse);
-  transition: transform 0.15s ease, box-shadow 0.2s ease;
-  -webkit-tap-highlight-color: transparent;
-}
-.color-swatch:active {
+
+.ap-swatch-item:active .ap-swatch-circle {
   transform: scale(0.92);
 }
-.color-swatch--active {
-  box-shadow: 0 0 0 2px var(--color-bg-white), 0 0 0 4px var(--color-primary);
+
+.ap-swatch-circle.is-active {
+  box-shadow: 0 0 0 2.5px var(--bg-surface), 0 0 0 4.5px var(--accent);
 }
 
-/* Preview cards */
-.ap-preview-card {
-  background: var(--color-surface-muted);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-xl);
-  padding: var(--space-4);
-  margin-top: var(--space-2);
-  margin-bottom: var(--space-2);
+.ap-swatch-check {
+  width: 17px;
+  height: 17px;
 }
-.dark .ap-preview-card {
-  background: var(--color-surface);
-  border-color: var(--color-surface-muted);
-}
-.ap-preview-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.ap-preview-icon {
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-lg);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 18px;
-  flex-shrink: 0;
-  color: var(--color-text-inverse);
-}
-.ap-preview-icon--muted {
-  background: var(--color-surface-muted);
-  border: 1px solid var(--color-border);
-  color: inherit;
-}
-.dark .ap-preview-icon--muted {
-  background: var(--color-surface-muted);
-  border-color: var(--color-border);
-}
-.ap-preview-info {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  flex: 1;
-}
-.ap-preview-name {
-  font-size: var(--font-size-section);
+
+.ap-swatch-name {
+  font-size: 11.5px;
   font-weight: 500;
-  color: var(--color-text);
-}
-.dark .ap-preview-name {
-  color: var(--color-text);
-}
-.ap-preview-detail {
-  font-size: var(--font-size-caption);
-  color: var(--color-text-muted);
-}
-.dark .ap-preview-detail {
-  color: var(--color-text-muted);
+  color: var(--label-2);
 }
 
-/* Toggle switch */
-.ap-toggle {
-  width: 44px;
-  height: 26px;
-  border-radius: 999px;
-  background: var(--color-border-divider);
+.ap-preview__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
   position: relative;
-  cursor: pointer;
-  transition: background 0.2s ease;
+}
+
+.ap-preview__row + .ap-preview__row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 0.5px;
+  background: var(--separator-hairline);
+}
+
+.ap-preview__info {
+  min-width: 0;
+}
+
+.ap-preview__title {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--label-1);
+}
+
+.ap-preview__sub {
+  font-size: 12px;
+  color: var(--label-2);
+  margin-top: 2px;
+}
+
+.ap-preview__link {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--accent-ink);
   flex-shrink: 0;
 }
-.ap-toggle--on {
-  background: var(--color-primary);
-}
-.ap-toggle__thumb {
-  width: 22px;
-  height: 22px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface);
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  transition: transform 0.2s ease;
-  box-shadow: 0 1px 3px rgba(var(--rgb-black), 0.15);
-}
-.ap-toggle--on .ap-toggle__thumb {
-  transform: translateX(18px);
+
+.ap-preview__cta {
+  border: none;
+  height: 30px;
+  padding: 0 16px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 600;
+  flex-shrink: 0;
 }
 </style>

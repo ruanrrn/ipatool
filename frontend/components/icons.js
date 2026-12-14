@@ -1,13 +1,17 @@
 // Inline SVG icon components — 24×24 standard viewBox
 import { h } from 'vue'
 
-function svgIcon(pathData, viewBox = '0 0 24 24') {
+function svgIcon(pathData, viewBox = '0 0 24 24', { filled = false } = {}) {
   return {
     name: 'SvgIcon',
     render() {
       return h('svg', {
         viewBox,
-        fill: 'currentColor',
+        fill: filled ? 'currentColor' : 'none',
+        stroke: filled ? 'none' : 'currentColor',
+        'stroke-width': filled ? undefined : '2',
+        'stroke-linecap': filled ? undefined : 'round',
+        'stroke-linejoin': filled ? undefined : 'round',
         style: 'width:1em;height:1em;display:inline-block;vertical-align:-0.125em'
       }, [
         h('path', { d: pathData })
@@ -49,7 +53,8 @@ export const Star = svgIcon(
 // StarFilled (solid)
 export const StarFilled = svgIcon(
   'M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z',
-  '0 0 24 24'
+  '0 0 24 24',
+  { filled: true }
 )
 
 // Install (phone + download arrow)

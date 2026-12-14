@@ -1,25 +1,25 @@
 <template>
-  <div class="login-shell flex items-center justify-center bg-surface-page dark:bg-surface-dark-page px-5 py-10">
+  <div class="login-shell flex items-center justify-center px-5 py-10">
     <div
       v-if="viewMode === 'login'"
-      class="w-full max-w-[420px]"
+      class="login-card w-full max-w-[392px]"
     >
       <!-- Brand Area -->
-      <div class="mb-8 flex flex-col items-center text-center">
+      <div class="mb-7 flex flex-col items-center text-center">
         <div class="brand-icon">
-          i
+          iP
         </div>
-        <h1 class="mb-1 text-[20px] font-bold text-txt dark:text-txt-dark">
+        <h1 class="mb-1 text-[22px] font-bold tracking-tight text-txt dark:text-txt-dark">
           ipaTool
         </h1>
-        <p class="text-[14px] text-txt-secondary dark:text-txt-dark-secondary">
-          IPA 下载 · 签名 · 管理
+        <p class="text-[13px] text-txt-secondary dark:text-txt-dark-secondary">
+          多区 App Store · 历史版本 · Safari OTA 直装
         </p>
       </div>
 
       <!-- Login Form -->
       <form
-        class="login-form space-y-3"
+        class="login-form aplus-group p-4 space-y-3"
         @submit.prevent="handleLogin"
       >
         <MobileInput
@@ -171,47 +171,50 @@ const handleChangePasswordSuccess = async (user) => {
 .login-shell {
   min-height: 100svh;
   min-height: 100dvh;
+  background: var(--bg-canvas);
   /* Avoid soft-keyboard overlap on iOS Safari (set by useKeyboardAware) */
   padding-bottom: max(40px, var(--kb-inset-bottom, 0px));
 }
 
-/* Brand icon — match home card-icon radius */
+/* Brand icon — Apple squircle ratio */
 .brand-icon {
-  width: 64px;
-  height: 64px;
+  width: 60px;
+  height: 60px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-xl);
-  background: var(--color-primary);
-  color: var(--color-text-inverse);
-  font-size: 28px;
+  border-radius: 14px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 24px;
   font-weight: 700;
+  letter-spacing: -0.03em;
   margin-bottom: var(--space-3);
+  box-shadow: var(--shadow-elevated-hover);
 }
 
-/* Login button (matches MobileButton primary) */
+/* Login button */
 .login-btn {
   width: 100%;
-  min-height: var(--size-control-lg);
-  padding: 14px;
-  border-radius: var(--radius-xl);
+  min-height: 46px;
+  padding: 12px 16px;
+  border-radius: var(--r-sm);
   border: none;
-  background: var(--color-primary);
-  color: var(--color-text-inverse);
-  font-size: var(--font-size-section);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 15px;
   font-weight: 600;
   cursor: pointer;
-  margin-top: 8px;
-  transition: background 0.15s ease, transform 0.15s ease;
+  margin-top: 6px;
+  transition: background var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-ios);
   -webkit-tap-highlight-color: transparent;
 }
 .login-btn:active:not(:disabled) {
-  background: var(--color-primary-hover);
+  background: var(--accent-hover);
   transform: scale(0.98);
 }
 .login-btn:disabled {
-  background: var(--color-text-disabled);
+  opacity: 0.45;
   cursor: not-allowed;
 }
 </style>

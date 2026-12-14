@@ -90,16 +90,35 @@ export function useCurrentVersionArtifacts({
     }) || null
   })
 
+  const currentVersionDownloadedFile = computed(() => {
+    if (!getRefValue(appid)) return null
+    const idx = getRefValue(selectedAccount)
+    if (idx === null || idx === undefined) return null
+    const account = getRefValue(accounts)?.[idx]
+    if (!account) return null
+
+    const currentAppId = normalizeComparableValue(getRefValue(appid))
+    const currentAccountEmail = normalizeComparableValue(account.email)
+
+    return (getRefValue(downloadedIpaFiles) || []).find((file) => {
+      const fileAppId = normalizeComparableValue(file.appId)
+      const fileAccountEmail = normalizeComparableValue(file.accountEmail)
+      if (fileAppId !== currentAppId || fileAccountEmail !== currentAccountEmail) return false
+
+      return getCurrentVersionMatchScore(file.versionId, file.version) >= 0
+    }) || null
+  })
+
   const showCurrentVersionProgressCard = computed(() => !!currentVersionActiveTask.value)
   const currentVersionProgressPercent = computed(() => Number(currentVersionActiveTask.value?.progress ?? 0))
   const currentVersionProgressStage = computed(() => localizeProgressStage(currentVersionActiveTask.value?.stage || '准备中…'))
   const currentVersionProgressMode = computed(() => currentVersionActiveTask.value?.autoInstallRequested ? 'installing' : 'downloading')
-  const currentVersionDownloadUrl = computed(() => currentVersionReadyTask.value?.downloadUrl || '')
-  const currentVersionInstallUrl = computed(() => currentVersionReadyTask.value?.installUrl || '')
-  const currentVersionFileSize = computed(() => Number(currentVersionReadyTask.value?.fileSize || 0))
-  const currentVersionOtaInstallable = computed(() => !!currentVersionReadyTask.value?.otaInstallable)
-  const currentVersionInstallMethod = computed(() => currentVersionReadyTask.value?.installMethod || '')
-  const currentVersionInspection = computed(() => currentVersionReadyTask.value?.inspection || null)
+  const currentVersionDownloadUrl = computed(() => currentVersionReadyTask.value?.downloadUrl || currentVersionDownloadedFile.value?.downloadUrl || '')
+  const currentVersionInstallUrl = computed(() => currentVersionReadyTask.value?.installUrl || currentVersionDownloadedFile.value?.installUrl || '')
+  const currentVersionFileSize = computed(() => Number(currentVersionReadyTask.value?.fileSize || currentVersionDownloadedFile.value?.fileSize || 0))
+  const currentVersionOtaInstallable = computed(() => !!(currentVersionReadyTask.value?.otaInstallable ?? currentVersionDownloadedFile.value?.otaInstallable))
+  const currentVersionInstallMethod = computed(() => currentVersionReadyTask.value?.installMethod || currentVersionDownloadedFile.value?.installMethod || '')
+  const currentVersionInspection = computed(() => currentVersionReadyTask.value?.inspection || currentVersionDownloadedFile.value?.inspection || null)
   const currentVersionProgressButtonLabel = computed(() => {
     const percent = Math.max(0, Math.min(100, currentVersionProgressPercent.value))
     if (currentVersionProgressMode.value === 'installing') {
@@ -109,23 +128,7 @@ export function useCurrentVersionArtifacts({
   })
 
   const isCurrentVersionDownloaded = computed(() => {
-    if (currentVersionReadyTask.value) return true
-    if (!getRefValue(appid)) return false
-    const idx = getRefValue(selectedAccount)
-    if (idx === null || idx === undefined) return false
-    const account = getRefValue(accounts)?.[idx]
-    if (!account) return false
-
-    const currentAppId = normalizeComparableValue(getRefValue(appid))
-    const currentAccountEmail = normalizeComparableValue(account.email)
-
-    return (getRefValue(downloadedIpaFiles) || []).some((file) => {
-      const fileAppId = normalizeComparableValue(file.appId)
-      const fileAccountEmail = normalizeComparableValue(file.accountEmail)
-      if (fileAppId !== currentAppId || fileAccountEmail !== currentAccountEmail) return false
-
-      return getCurrentVersionMatchScore(file.versionId, file.version) >= 0
-    })
+    return Boolean(currentVersionReadyTask.value || currentVersionDownloadedFile.value)
   })
 
   const resolveSelectedVersionPayload = () => {

@@ -1,206 +1,358 @@
 <template>
-  <div class="home-page page-shell">
-    <div class="home-page__fixed px-5">
-      <h1 class="home-page__title">
-        首页
-      </h1>
-      <div class="home-page__search-wrap">
-        <!-- Search Bar -->
-        <MobileInput
-          v-model="searchQuery"
-          placeholder="搜索应用名称或输入 App ID..."
-          :loading="searching"
-          :disabled="accounts.length === 0"
-          clearable
-          size="large"
-          class="search-input search-input--fused-top"
-          @input="handleSearch"
-          @keyup.enter="handleSearch"
-        >
-          <template #prefix>
-            <Search class="search-input__icon" />
-          </template>
-        </MobileInput>
-
-        <AccountPicker
-          :accounts="accounts"
-          :selected-account="selectedAccount"
-          @update:selected-account="selectedAccount = $event"
-          @go-to-account="goToAccountTab"
-        />
-
-        <!-- Direct App ID Confirm Button -->
+  <div
+    class="explore-shell"
+    :class="isDesktop ? 'explore-shell--desktop' : 'explore-shell--mobile'"
+  >
+    <!-- Primary List Column (Full-width on Mobile, 396px Master Pane on Desktop) -->
+    <div class="explore-pane">
+      <!-- Frosted Top Navigation & Search -->
+      <div class="explore-nav">
         <div
-          v-if="isAppIdInput && searchQuery && !searching"
-          class="status-panel mt-3 flex items-center justify-between p-4"
+          v-if="!isDesktop"
+          class="explore-nav__row"
         >
-          <div class="flex-1">
-            <p class="text-caption font-medium text-txt-secondary">
-              App ID: <span class="font-bold">{{ searchQuery.trim() }}</span>
-            </p>
-            <p class="text-nano text-txt-secondary mt-1">
-              即使未找到应用信息，也可以继续查询版本号
-            </p>
-          </div>
-          <MobileButton
-            type="primary"
-            size="small"
-            @click="confirmDirectAppId"
-          >
-            确认并继续
-          </MobileButton>
+          <h1 :class="isSearchFocused && !searchQuery.trim() ? 'explore-stitle' : 'explore-ltitle'">
+            探索
+          </h1>
+          <AccountScopeButton
+            :accounts="accounts"
+            :selected-account="selectedAccount"
+            @update:selected-account="selectedAccount = $event"
+            @go-to-account="emit('navigate-to-account')"
+          />
         </div>
-      </div>
-    </div>
-    <div class="home-page__results">
-      <div class="home-page__results-inner px-5">
-        <!-- Search Results Count -->
-        <p
-          v-if="searchResults.length > 0"
-          class="search-results-count"
-        >
-          找到 {{ searchResults.length }} 个结果
-        </p>
-
-        <!-- Search Results -->
         <div
-          v-if="searchResults.length > 0"
-          class="search-results-list"
+          v-else
+          class="explore-nav__desk-head"
         >
+          <span class="explore-desk-title">
+            {{ activeAccountRegionName }}商店检索
+          </span>
+          <span class="explore-desk-kbd font-mono">⌘K</span>
+        </div>
+
+        <div class="explore-search-row">
+          <div class="explore-search">
+            <Search class="explore-search__icon" />
+            <input
+              ref="searchInputRef"
+              v-model="searchQuery"
+              data-home-search-input
+              type="search"
+              class="explore-search__input"
+              :disabled="accounts.length === 0"
+              :placeholder="accounts.length === 0 ? '请先在设置中登录 Apple 账号' : '名称、App ID 或商店链接'"
+              @focus="isSearchFocused = true"
+              @input="handleSearchInput"
+              @keyup.enter="handleSearchEnter"
+            >
+            <button
+              v-if="searchQuery"
+              type="button"
+              class="explore-search__clear"
+              aria-label="清空搜索"
+              @click="clearQuery"
+            >
+              <SvgIcon
+                class="h-3.5 w-3.5"
+                :icon="closeIcon"
+              />
+            </button>
+          </div>
           <button
-            v-for="app in searchResults"
-            :key="app.trackId"
-            class="result-item"
-            @click="selectApp(app)"
+            v-if="isSearchFocused || searchQuery.trim() || searchResults.length > 0"
+            type="button"
+            class="explore-cancel-btn"
+            @click="cancelSearch"
           >
-            <img 
-              :src="app.artworkUrl100 || app.artworkUrl60"
-              :alt="app.trackName"
-              class="result-item__icon"
-            >
-            <div class="result-item__info">
-              <h3 class="result-item__name">
-                {{ app.trackName }}
-              </h3>
-              <p class="result-item__dev">
-                {{ app.artistName }}
-              </p>
-              <div class="result-item__meta">
-                <span class="result-item__tag">
-                  {{ getSearchResultCategory(app) }}
-                </span>
-                <span class="result-item__tag">
-                  {{ getSearchResultVersionLabel(app) }}
-                </span>
-                <span class="result-item__tag">
-                  {{ getSearchResultSizeLabel(app) }}
-                </span>
-                <span class="result-item__tag result-item__tag--price">
-                  {{ getSearchResultPriceLabel(app) }}
-                </span>
-                <span
-                  class="result-item__tag"
-                  :class="getSearchResultPurchaseClass(app)"
-                  :title="getSearchResultPurchaseState(app)?.error || ''"
-                >
-                  {{ getSearchResultPurchaseLabel(app) }}
-                </span>
-              </div>
-            </div>
-            <span
-              class="result-item__fav"
-              :class="{ active: isAppFavorited(app.trackId) }"
-              role="button"
-              :aria-label="isAppFavorited(app.trackId) ? '取消收藏' : '收藏'"
-              tabindex="0"
-              @click.stop="quickToggleFavorite(app)"
-              @keydown.enter.prevent="quickToggleFavorite(app)"
-              @keydown.space.prevent="quickToggleFavorite(app)"
-            >
-              <i><component :is="isAppFavorited(app.trackId) ? StarFilled : Star" /></i>
-              <span
-                v-if="getArchivedVersionCount(app.trackId) > 0"
-                class="result-item__fav-count"
-              >
-                {{ getArchivedVersionCount(app.trackId) }}
-              </span>
-            </span>
+            取消
           </button>
         </div>
+      </div>
 
-        <!-- Search Loading Skeleton -->
-        <div
-          v-if="searching && searchResults.length === 0"
-          class="search-results-list search-results-list--skeleton"
-          aria-busy="true"
-          aria-label="搜索中"
-        >
+      <!-- Scrollable State-Driven Body (S0 / S1 / S2 / S3) -->
+      <div class="explore-scroll">
+        <div class="explore-scroll__inner">
+          <!-- No Accounts Banner -->
           <div
-            v-for="n in 5"
-            :key="`skeleton-${n}`"
-            class="result-item result-item--skeleton"
+            v-if="accounts.length === 0"
+            class="aplus-group explore-empty-card"
           >
-            <div class="skeleton skeleton--icon" />
-            <div class="result-item__info result-item__info--skeleton">
-              <div class="skeleton skeleton--line skeleton--title" />
-              <div class="skeleton skeleton--line skeleton--sub" />
-              <div class="skeleton skeleton--tags">
-                <div class="skeleton skeleton--tag" />
-                <div class="skeleton skeleton--tag" />
-                <div class="skeleton skeleton--tag" />
+            <div class="explore-empty-card__title">
+              尚未登录 Apple ID
+            </div>
+            <p class="explore-empty-card__desc">
+              添加一个或多个区服（国区 / 美区 / 日区）的 Apple 账号即可开始检索与下载历史版本 IPA。
+            </p>
+            <button
+              type="button"
+              class="explore-primary-btn"
+              @click="emit('navigate-to-account')"
+            >
+              添加 Apple 账号
+            </button>
+          </div>
+
+          <!-- S1: Focused + Empty Query -> Search History Only -->
+          <template v-else-if="homeState === 's1'">
+            <div
+              v-if="searchHistory.length > 0"
+              class="explore-block"
+            >
+              <div class="aplus-section-title">
+                <span>最近搜索</span>
+                <button
+                  type="button"
+                  class="explore-text-btn"
+                  @click="clearSearchHistory"
+                >
+                  清除
+                </button>
+              </div>
+              <div class="aplus-group">
+                <button
+                  v-for="item in searchHistory.slice(0, 8)"
+                  :key="`${item.region}:${item.query}:${item.ts}`"
+                  type="button"
+                  class="history-row"
+                  @click="applyHistoryQuery(item.query)"
+                >
+                  <Search class="history-row__icon" />
+                  <span class="history-row__text">{{ item.query }}</span>
+                  <SvgIcon
+                    class="history-row__chev"
+                    :icon="chevronRightIcon"
+                  />
+                </button>
               </div>
             </div>
-          </div>
-        </div>
-
-        <!-- Search History (shown when no query, no results, no selected app) -->
-        <div
-          v-if="!searchQuery.trim() && searchResults.length === 0 && !selectedApp && searchHistory.length > 0"
-          class="search-history"
-        >
-          <div class="search-history__header">
-            <span class="search-history__title">最近搜索</span>
-            <button
-              class="search-history__clear"
-              type="button"
-              @click="clearSearchHistory"
+            <div
+              v-else
+              class="explore-subtle-hint"
             >
-              清除
-            </button>
-          </div>
-          <div class="search-history__tags">
-            <button
-              v-for="item in searchHistory"
-              :key="`${item.region}:${item.query}:${item.ts}`"
-              class="search-history__tag"
-              type="button"
-              @click="searchQuery = item.query; handleSearch()"
-            >
-              {{ item.query }}
-            </button>
-          </div>
-        </div>
+              输入应用名称、纯数字 App ID 或 App Store 商店链接开始检索
+            </div>
+          </template>
 
-        <!-- Empty State -->
-        <div
-          v-if="!selectedApp && showHomeSections && activeTaskCount <= 0"
-          class="empty-state-home"
-        >
-          <div class="empty-state-home__icon">
-            📋
-          </div>
-          <p class="empty-state-home__title">
-            暂无进行中的任务
-          </p>
-          <p class="empty-state-home__desc">
-            搜索应用开始使用
-          </p>
+          <!-- S2: Direct App ID or App Store Link Resolve Card -->
+          <template v-else-if="homeState === 's2'">
+            <div class="aplus-section-title">
+              <span>App ID 精准直达</span>
+              <span class="font-mono">id{{ parsedDirectAppId }}</span>
+            </div>
+            <div class="aplus-group direct-card">
+              <div class="direct-card__title">
+                App ID {{ parsedDirectAppId }}
+              </div>
+              <p class="direct-card__desc">
+                即使商店搜索未返回该条目（如已下架应用），也可直接查询其历史版本列表。
+              </p>
+              <button
+                type="button"
+                class="explore-primary-btn"
+                @click="handleConfirmDirectAppId"
+              >
+                查询历史版本
+              </button>
+            </div>
+          </template>
+
+          <!-- S3: Keyword Search Results (or Loading Skeleton) -->
+          <template v-else-if="homeState === 's3'">
+            <div
+              v-if="searching && searchResults.length === 0"
+              class="aplus-group"
+              aria-busy="true"
+              aria-label="搜索中"
+            >
+              <div
+                v-for="n in 5"
+                :key="`sk-${n}`"
+                class="res-row res-row--skeleton"
+              >
+                <div class="sk-box sk-icon" />
+                <div class="res-row__body">
+                  <div class="sk-box sk-line-1" />
+                  <div class="sk-box sk-line-2" />
+                </div>
+                <div class="sk-box sk-pill" />
+              </div>
+            </div>
+
+            <template v-else-if="searchResults.length > 0">
+              <div class="aplus-section-title">
+                <span>{{ activeAccountRegionName }}商店结果 ({{ searchResults.length }})</span>
+                <button
+                  v-if="activeTaskCount > 0"
+                  type="button"
+                  class="active-mini-tag tnum"
+                  @click="goToQueueTab"
+                >
+                  <span class="active-mini-dot" />
+                  下载中 {{ activeTaskCount }} 项
+                </button>
+              </div>
+              <div class="aplus-group">
+                <div
+                  v-for="app in searchResults"
+                  :key="app.trackId"
+                  class="res-row"
+                  :class="{ 'is-selected': isDesktop && selectedApp?.trackId === app.trackId }"
+                  role="button"
+                  tabindex="0"
+                  @click="openAppFromSearch(app)"
+                  @keydown.enter.prevent="openAppFromSearch(app)"
+                >
+                  <AppArtwork
+                    :src="app.artworkUrl100 || app.artworkUrl60"
+                    :alt="app.trackName"
+                    :label="app.trackName"
+                    class="res-row__icon"
+                  />
+                  <div class="res-row__body">
+                    <div class="res-row__title">
+                      {{ app.trackName }}
+                    </div>
+                    <div class="res-row__sub">
+                      {{ app.artistName || getSearchResultCategory(app) }} · {{ getSearchResultCategory(app) }}
+                    </div>
+                    <div class="res-row__meta font-mono">
+                      {{ getSearchResultVersionLabel(app) }} · {{ getSearchResultSizeLabel(app) }}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="dec-pill"
+                    :class="getDecisionPill(app).cls"
+                    :title="getDecisionPill(app).title"
+                    @click.stop="handleDecisionPillClick(app)"
+                  >
+                    {{ getDecisionPill(app).label }}
+                  </button>
+                </div>
+              </div>
+            </template>
+
+            <div
+              v-else
+              class="aplus-group explore-empty-card"
+            >
+              <div class="explore-empty-card__title">
+                未找到匹配应用
+              </div>
+              <p class="explore-empty-card__desc">
+                可尝试切换右上角账号区服，或直接粘贴纯数字 App ID 查询历史版本。
+              </p>
+            </div>
+          </template>
+
+          <!-- S0: Idle Home (Active Task Strip + Recent Local IPA Rail + Quick Prompt) -->
+          <template v-else>
+            <!-- Single-line Active Task Summary Bar (only shown when tasks are active) -->
+            <button
+              v-if="activeTaskCount > 0"
+              type="button"
+              class="aplus-group active-strip"
+              @click="goToQueueTab"
+            >
+              <span class="active-strip__left">
+                <span class="active-mini-dot" />
+                <span class="tnum">正在下载 {{ activeTaskCount }} 项 · {{ activeSummaryPercent }}%</span>
+              </span>
+              <SvgIcon
+                class="history-row__chev"
+                :icon="chevronRightIcon"
+              />
+            </button>
+
+            <!-- Recent Local IPAs Horizontal Quick-Install Rail -->
+            <div
+              v-if="recentLocalIpas.length > 0"
+              class="explore-block"
+            >
+              <div class="aplus-section-title">
+                <span>最近本地 IPA · 点击直装</span>
+                <button
+                  type="button"
+                  class="explore-text-btn"
+                  @click="goToQueueTab"
+                >
+                  全部 {{ downloadedIpaFiles.length }} 个
+                </button>
+              </div>
+              <div class="recent-rail">
+                <button
+                  v-for="ipa in recentLocalIpas"
+                  :key="ipa.id || `${ipa.appId}-${ipa.versionId}`"
+                  type="button"
+                  class="recent-tile"
+                  @click="openLocalIpaInstall(ipa)"
+                >
+                  <AppArtwork
+                    :src="ipa.artworkUrl"
+                    :alt="ipa.appName"
+                    :label="ipa.appName"
+                    class="recent-tile__icon"
+                  />
+                  <span class="recent-tile__name">{{ ipa.appName || `App ${ipa.appId}` }}</span>
+                  <span class="recent-tile__ver font-mono">v{{ ipa.version || '?' }}</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Search History Preview in Idle (when no recent IPAs or alongside) -->
+            <div
+              v-if="searchHistory.length > 0"
+              class="explore-block"
+            >
+              <div class="aplus-section-title">
+                <span>最近搜索</span>
+                <button
+                  type="button"
+                  class="explore-text-btn"
+                  @click="clearSearchHistory"
+                >
+                  清除
+                </button>
+              </div>
+              <div class="aplus-group">
+                <button
+                  v-for="item in searchHistory.slice(0, 5)"
+                  :key="`idle-${item.region}:${item.query}:${item.ts}`"
+                  type="button"
+                  class="history-row"
+                  @click="applyHistoryQuery(item.query)"
+                >
+                  <Search class="history-row__icon" />
+                  <span class="history-row__text">{{ item.query }}</span>
+                  <SvgIcon
+                    class="history-row__chev"
+                    :icon="chevronRightIcon"
+                  />
+                </button>
+              </div>
+            </div>
+
+            <!-- Clean Minimal Prompt when brand-new -->
+            <div
+              v-if="recentLocalIpas.length === 0 && searchHistory.length === 0 && activeTaskCount === 0"
+              class="aplus-group explore-empty-card"
+            >
+              <div class="explore-empty-card__title">
+                搜索应用或粘贴 App ID
+              </div>
+              <p class="explore-empty-card__desc">
+                支持查询历史版本、领取免费应用、无框备注收藏及 Safari OTA 一键安装。
+              </p>
+            </div>
+          </template>
         </div>
       </div>
     </div>
 
+    <!-- Version Inspector (Inline Right Column on Desktop, Bottom Sheet on Mobile) -->
     <DownloadVersionSheet
-      v-model:version-note="versionNote"
+      :variant="isDesktop ? 'inline' : 'sheet'"
       :app="selectedApp"
       :versions="versions"
       :selected-version="selectedVersion"
@@ -210,86 +362,92 @@
       :format-file-size="formatFileSize"
       :purchase-required="purchaseRequired"
       :download-blocked-reason="downloadBlockedReason"
-      :current-version-download-url="currentVersionDownloadUrl"
-      :current-version-install-url="currentVersionInstallUrl"
-      :current-version-file-size="currentVersionFileSize"
-      :current-version-ota-installable="currentVersionOtaInstallable"
-      :current-version-install-method="currentVersionInstallMethod"
-      :current-version-inspection="currentVersionInspection"
-      :is-https="isHttps"
-      :current-protocol="currentProtocol"
       :selected-account="selectedAccount"
+      :account-region-label="activeAccountRegionName"
       :checking-purchase-status="checkingPurchaseStatus"
       :claim-required="claimRequired"
       :claiming-selected-app="claimingSelectedApp"
       :purchase-action-label="purchaseActionLabel"
       :show-current-version-progress-card="showCurrentVersionProgressCard"
-      :current-version-progress-mode="currentVersionProgressMode"
       :current-version-progress-button-label="currentVersionProgressButtonLabel"
       :download-blocked="downloadBlocked"
       :is-current-version-downloaded="isCurrentVersionDownloaded"
-      :is-current-app-favorited="isCurrentAppFavorited"
-      :favorite-loading="favoriteLoading"
-      :downloading="downloading"
+      :favorited-version-ids="currentAppFavoritedVersionIds"
+      :version-notes-map="archivedVersionNotes"
+      :downloaded-version-ids="currentAppDownloadedVersionIds"
       @close="emit('app-selected', null)"
       @version-selected="handleVersionSelected"
-      @manual-version-request="showManualVersionDialog = true"
+      @manual-version-submit="handleManualVersionSubmit"
       @download-ipa="downloadCompletedIpa"
-      @install-ipa="installDownloadedIpa"
+      @install-ipa="openCurrentVersionOtaGuide"
       @buy-or-claim="buyOrClaimSelectedApp"
       @download="directLinkDownload"
       @install="startInstallFlow"
-      @toggle-favorite="toggleFavoriteApp"
+      @favorite-version="handleRowFavoriteVersion"
+      @save-note="handleRowSaveNote"
+      @unfavorite-version="handleRowUnfavoriteVersion"
     />
 
-    <ManualVersionDialog
-      v-model="showManualVersionDialog"
-      @submit="handleManualVersionSubmit"
+    <!-- Safari OTA Closure Guide & Desktop QR Sheet -->
+    <InstallGuideSheet
+      v-model="otaGuide.visible"
+      :app-name="otaGuide.appName"
+      :version="otaGuide.version"
+      :install-url="otaGuide.installUrl"
+      :download-url="otaGuide.downloadUrl"
+      @trigger-install="handleOtaTrigger"
+      @download-ipa="handleOtaDownloadFallback"
     />
   </div>
 </template>
 
 <script setup>
-import { computed, ref, onMounted, onActivated, onBeforeUnmount, watch } from 'vue'
-
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { API_BASE } from '../config.js'
 import { useAppStore } from '../stores/app'
 import { useSearch } from '../composables/useSearch.js'
 import { useAccounts } from '../composables/useAccounts.js'
-import { Toast } from './MobileToast.vue'
-import { Confirm } from './MobileConfirm.vue'
-import { Search, Star, StarFilled } from './icons'
 import { useDownload } from '../composables/useDownload.js'
-import { apiFetch } from '../utils/api.js'
 import { useCurrentVersionArtifacts } from '../composables/useCurrentVersionArtifacts.js'
 import { useDownloadAccountSelection } from '../composables/useDownloadAccountSelection.js'
 import { useDownloadArchiveFavorites } from '../composables/useDownloadArchiveFavorites.js'
 import { useDownloadVersions } from '../composables/useDownloadVersions.js'
+import { apiFetch } from '../utils/api.js'
+import { formatRegionName } from '../utils/region.js'
 import { normalizeFetchedVersion } from '../utils/version.js'
-
-import MobileButton from './MobileButton.vue'
-import MobileInput from './MobileInput.vue'
-import AccountPicker from './AccountPicker.vue'
-import ManualVersionDialog from './ManualVersionDialog.vue'
+import { Search } from './icons'
+import { Toast } from './MobileToast.vue'
+import AppArtwork from './AppArtwork.vue'
+import AccountScopeButton from './AccountScopeButton.vue'
 import DownloadVersionSheet from './DownloadVersionSheet.vue'
+import InstallGuideSheet from './ui/InstallGuideSheet.vue'
+import SvgIcon from './SvgIcon.vue'
+import closeIcon from '../assets/icons/close.svg?raw'
+import chevronRightIcon from '../assets/icons/chevron-right.svg?raw'
 
 const appStore = useAppStore()
 
 const props = defineProps({
- selectedApp: {
- type: Object,
- default: null
- },
- accountsUpdated: {
- type: Number,
- default: 0
- }
+  selectedApp: { type: Object, default: null },
+  accountsUpdated: { type: Number, default: 0 },
+  isDesktop: { type: Boolean, default: false }
 })
 
-// Make selectedApp reactive for template
 const selectedApp = computed(() => props.selectedApp)
+const emit = defineEmits(['download-started', 'app-selected', 'navigate-to-account'])
 
-const emit = defineEmits(['download-started', 'app-selected'])
+const searchInputRef = ref(null)
+const isSearchFocused = ref(false)
+const pendingAppStoreCheck = ref(false)
+const downloadedIpaFiles = ref([])
+
+const otaGuide = reactive({
+  visible: false,
+  appName: '',
+  version: '',
+  installUrl: '',
+  downloadUrl: ''
+})
 
 const { accounts, loadAccounts } = useAccounts()
 const {
@@ -299,7 +457,38 @@ const {
   resolveActiveAccount
 } = useDownloadAccountSelection({ accounts, loadAccounts, appStore })
 
-// Initialize download composable
+// Keep desktop sidebar account switch synced into DownloadManager
+watch(() => appStore.downloadState.selectedAccountIndex, (storeIdx) => {
+  const normalized = normalizeAccountIndex(storeIdx)
+  if (normalized !== null && normalized !== selectedAccount.value && accounts.value[normalized]) {
+    selectedAccount.value = normalized
+  }
+})
+
+const activeAccountRegionName = computed(() => {
+  const acc = accounts.value[selectedAccount.value]
+  return formatRegionName(acc?.region || 'US')
+})
+
+const normalizeDownloadedIpaFile = (file) => ({
+  ...file,
+  appId: String(file?.appId ?? file?.app_id ?? file?.trackId ?? file?.id ?? ''),
+  accountEmail: String(file?.accountEmail ?? file?.account_email ?? file?.apple_id ?? file?.email ?? ''),
+  version: String(file?.version ?? file?.bundle_version ?? file?.appVersion ?? ''),
+  versionId: String(file?.versionId ?? file?.version_id ?? file?.appVerId ?? file?.app_version_id ?? file?.external_identifier ?? '')
+})
+
+const loadDownloadedIpaFiles = async () => {
+  try {
+    const { data } = await apiFetch(`${API_BASE}/ipa-files`, { credentials: 'include' })
+    if (data.ok && Array.isArray(data.data)) {
+      downloadedIpaFiles.value = data.data.map(normalizeDownloadedIpaFile)
+    }
+  } catch (e) {
+    console.warn('Failed to load ipa files:', e)
+  }
+}
+
 const {
   downloading,
   showProgress,
@@ -331,11 +520,9 @@ const {
 } = useDownload({
   onDownloadStarted: (queueItem) => {
     emit('download-started', queueItem)
-    // Also sync to store
     appStore.addToQueue(queueItem)
   },
   onDownloadComplete: () => {
-    // Load downloaded IPA files after completion
     loadDownloadedIpaFiles()
   },
   onDownloadFailed: (error) => {
@@ -346,52 +533,27 @@ const {
   accounts
 })
 
-// Define helpers before useDownload since they're referenced in callbacks
-const normalizeDownloadedIpaFile = (file) => ({
-  ...file,
-  appId: String(file?.appId ?? file?.app_id ?? file?.trackId ?? file?.id ?? ''),
-  accountEmail: String(file?.accountEmail ?? file?.account_email ?? file?.apple_id ?? file?.email ?? ''),
-  version: String(file?.version ?? file?.bundle_version ?? file?.appVersion ?? ''),
-  versionId: String(file?.versionId ?? file?.version_id ?? file?.appVerId ?? file?.app_version_id ?? file?.external_identifier ?? '')
-})
-
-const loadDownloadedIpaFiles = async () => {
- try {
-    const { data } = await apiFetch(`${API_BASE}/ipa-files`, { credentials: 'include' })
-    if (data.ok && Array.isArray(data.data)) {
-      downloadedIpaFiles.value = data.data.map(normalizeDownloadedIpaFile)
-    }
-  } catch (e) {
-    console.warn('Failed to load ipa files:', e)
-  }
-}
-
-const pendingAppStoreCheck = ref(false)
-const downloadedIpaFiles = ref([])  // 缓存已下载的 IPA 文件列表
-
 const {
- searchQuery,
- searchResults,
- searchResultPurchaseStatusMap,
- searching,
- isAppIdInput,
- searchHistory,
- clearSearchHistory,
- handleSearch,
- selectApp,
+  searchQuery,
+  searchResults,
+  searchResultPurchaseStatusMap,
+  searching,
+  isAppIdInput,
+  searchHistory,
+  clearSearchHistory,
+  handleSearch,
   confirmDirectAppId: rawConfirmDirectAppId,
- getSearchResultCategory,
- getSearchResultVersionLabel,
- getSearchResultSizeLabel,
- getSearchResultPriceLabel,
- getSearchResultPurchaseState,
- getSearchResultPurchaseLabel,
- getSearchResultPurchaseClass,
+  refreshSearchResultsPurchaseStatus,
+  getSearchResultCategory,
+  getSearchResultVersionLabel,
+  getSearchResultSizeLabel,
+  getSearchResultPriceLabel,
+  getSearchResultPurchaseState
 } = useSearch(
- accounts,
- selectedAccount,
- (app) => emit('app-selected', app),
- { debounceDelay: 300 }
+  accounts,
+  selectedAccount,
+  (app) => emit('app-selected', app),
+  { debounceDelay: 300 }
 )
 
 let syncSelectedVersionNote = () => {}
@@ -403,7 +565,6 @@ const {
   selectedVersion,
   versionsFetched,
   fetchingVersions,
-  showManualVersionDialog,
   debouncedFetchVersions,
   resetVersionStateForAppChange,
   confirmDirectAppId,
@@ -420,14 +581,12 @@ const {
 })
 
 const {
-  favoriteLoading,
+  archivedVersionNotes,
   versionNote,
-  getArchivedVersionCount,
-  isCurrentAppFavorited,
-  isAppFavorited,
+  getArchivedVersionSet,
   loadArchivedAppIds,
-  quickToggleFavorite,
-  toggleFavoriteApp,
+  upsertFavoriteVersion,
+  unfavoriteVersion,
   syncSelectedVersionNote: syncArchiveSelectedVersionNote
 } = useDownloadArchiveFavorites({
   accounts,
@@ -443,13 +602,8 @@ syncSelectedVersionNote = syncArchiveSelectedVersionNote
 
 const {
   showCurrentVersionProgressCard,
-  currentVersionProgressMode,
   currentVersionDownloadUrl,
   currentVersionInstallUrl,
-  currentVersionFileSize,
-  currentVersionOtaInstallable,
-  currentVersionInstallMethod,
-  currentVersionInspection,
   currentVersionProgressButtonLabel,
   isCurrentVersionDownloaded,
   resolveSelectedVersionPayload
@@ -466,238 +620,407 @@ const {
   localizeProgressStage
 })
 
-const activeTaskCount = computed(() => {
-  return appStore.taskQueue.filter(t => t && ['downloading', 'processing'].includes(t.status)).length
+// S0 / S1 / S2 / S3 State Machine (Opus 5.5 §2.4)
+const parsedDirectAppId = computed(() => {
+  const raw = String(searchQuery.value || '').trim()
+  if (/^\d{5,}$/.test(raw)) return raw
+  const linkMatch = raw.match(/apps\.apple\.com\/.*\/id(\d{5,})/i)
+  if (linkMatch) return linkMatch[1]
+  return isAppIdInput.value ? raw : ''
 })
 
-const showHomeSections = computed(() => {
-  return !searching.value && !searchQuery.value.trim() && searchResults.value.length === 0 && !selectedApp.value
+const homeState = computed(() => {
+  const q = String(searchQuery.value || '').trim()
+  if (!q) {
+    if (searchResults.value.length > 0) return 's3'
+    return isSearchFocused.value ? 's1' : 's0'
+  }
+  if (parsedDirectAppId.value) return 's2'
+  return 's3'
 })
 
-// ===== End Orbit v3 =====
+const activeTasks = computed(() =>
+  appStore.taskQueue.filter(t => t && ['downloading', 'processing', 'queued', 'running'].includes(t.status))
+)
+const activeTaskCount = computed(() => activeTasks.value.length)
+const activeSummaryPercent = computed(() => {
+  if (activeTasks.value.length === 0) return 0
+  const total = activeTasks.value.reduce((sum, t) => sum + Number(t.progress || 0), 0)
+  return Math.round(total / activeTasks.value.length)
+})
 
-// isHttps, currentProtocol from useDownload (line 500-501)
+const recentLocalIpas = computed(() => {
+  const seen = new Set()
+  const out = []
+  for (const ipa of downloadedIpaFiles.value) {
+    const key = ipa.appId || ipa.id
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push(ipa)
+    if (out.length >= 8) break
+  }
+  return out
+})
 
-// Sync state with store on mount and update
+const localIpaByAppId = computed(() => {
+  const map = new Map()
+  for (const ipa of downloadedIpaFiles.value) {
+    if (ipa.appId && !map.has(ipa.appId)) map.set(ipa.appId, ipa)
+  }
+  return map
+})
+
+const currentAppFavoritedVersionIds = computed(() =>
+  selectedApp.value?.trackId ? getArchivedVersionSet(selectedApp.value.trackId) : new Set()
+)
+
+const currentAppDownloadedVersionIds = computed(() => {
+  const set = new Set()
+  const trackId = String(selectedApp.value?.trackId || appid.value || '')
+  if (!trackId) return set
+  for (const ipa of downloadedIpaFiles.value) {
+    if (ipa.appId === trackId && ipa.versionId) set.add(ipa.versionId)
+  }
+  return set
+})
+
+// Single trailing Decision Pill state machine (Opus 5.5 §2.6)
+const getDecisionPill = (app) => {
+  const localIpa = localIpaByAppId.value.get(String(app.trackId))
+  if (localIpa && localIpa.installUrl) {
+    return { label: '安装', cls: 'dec-pill--primary', action: 'install-local', title: '本地已有安装包，点击直装', localIpa }
+  }
+  const st = getSearchResultPurchaseState(app)
+  const price = Number(app?.price ?? 0)
+  const priceLabel = getSearchResultPriceLabel(app)
+
+  if ((!st && searching.value) || st?.status === 'checking') {
+    return { label: '检测中', cls: 'dec-pill--muted', action: 'open', title: '正在检测当前账号购买状态' }
+  }
+  if (st?.purchased || st?.status === 'owned') {
+    return { label: '下载', cls: 'dec-pill--tinted', action: 'open', title: '当前账号已拥有，点击选择历史版本' }
+  }
+  if (st?.needsPurchase || st?.status === 'not_owned') {
+    if (price > 0) {
+      return {
+        label: `${priceLabel} ⓘ`,
+        cls: 'dec-pill--paid',
+        action: 'paid-info',
+        title: '付费应用需先在 App Store 完成购买'
+      }
+    }
+    return { label: '领取', cls: 'dec-pill--primary', action: 'claim', title: '免费应用，点击领取并选择版本' }
+  }
+  if (st?.status === 'error') {
+    const isMismatch = /not in this store|not valid for use/i.test(String(st.error || ''))
+    return {
+      label: isMismatch ? '跨区' : '异常',
+      cls: 'dec-pill--muted',
+      action: 'open',
+      title: st.error || '状态检测异常，点击进入详情重试'
+    }
+  }
+  return { label: '获取', cls: 'dec-pill--tinted', action: 'open', title: '点击查看历史版本' }
+}
+
+const openAppFromSearch = (app) => {
+  emit('app-selected', app)
+}
+
+const handleDecisionPillClick = async (app) => {
+  const pill = getDecisionPill(app)
+  if (pill.action === 'install-local' && pill.localIpa) {
+    openLocalIpaInstall(pill.localIpa)
+    return
+  }
+  if (pill.action === 'paid-info') {
+    const appStoreUrl = app.trackViewUrl || `https://apps.apple.com/app/id${app.trackId}`
+    Toast.show({
+      message: 'ipaTool 无法代付，请先在 App Store 购买后再回此处下载历史版',
+      type: 'info',
+      duration: 4500,
+      action: {
+        label: '前往商店',
+        onClick: () => openExternalUrl(appStoreUrl)
+      }
+    })
+    return
+  }
+  openAppFromSearch(app)
+  if (pill.action === 'claim') {
+    await nextTick()
+    try {
+      const account = await resolveActiveAccount()
+      if (account) {
+        await claimSelectedAppInBackground(String(app.trackId), '')
+      }
+    } catch (error) {
+      Toast.error(error?.message || '领取失败')
+    }
+  }
+}
+
+const handleSearchInput = () => {
+  if (!parsedDirectAppId.value) {
+    handleSearch()
+  }
+}
+
+const handleSearchEnter = () => {
+  if (parsedDirectAppId.value) {
+    handleConfirmDirectAppId()
+  } else {
+    handleSearch()
+  }
+}
+
+const clearQuery = () => {
+  searchQuery.value = ''
+  searchResults.value = []
+  searchInputRef.value?.focus()
+}
+
+const cancelSearch = () => {
+  searchQuery.value = ''
+  searchResults.value = []
+  isSearchFocused.value = false
+  searchInputRef.value?.blur()
+}
+
+const applyHistoryQuery = (q) => {
+  searchQuery.value = q
+  isSearchFocused.value = false
+  if (!parsedDirectAppId.value) {
+    handleSearch()
+  }
+}
+
+const handleConfirmDirectAppId = () => {
+  if (!parsedDirectAppId.value) return
+  searchQuery.value = parsedDirectAppId.value
+  isSearchFocused.value = false
+  confirmDirectAppId()
+}
+
+const goToQueueTab = () => {
+  appStore.activeTab = 'ipa'
+}
+
+// OTA Closure Helpers
+const openLocalIpaInstall = (ipa) => {
+  otaGuide.appName = ipa.appName || `App ${ipa.appId}`
+  otaGuide.version = ipa.version || ''
+  otaGuide.installUrl = ipa.installUrl || ''
+  otaGuide.downloadUrl = ipa.downloadUrl || ''
+  otaGuide.visible = true
+}
+
+const openCurrentVersionOtaGuide = () => {
+  if (!currentVersionInstallUrl.value) {
+    Toast.warning('安装链接尚未生成')
+    return
+  }
+  const activeVer = versions.value.find(v => String(v.external_identifier ?? v.version_id ?? v.id) === String(selectedVersion.value))
+  otaGuide.appName = selectedApp.value?.trackName || `App ${appid.value}`
+  otaGuide.version = activeVer?.bundle_version || activeVer?.version || ''
+  otaGuide.installUrl = currentVersionInstallUrl.value
+  otaGuide.downloadUrl = currentVersionDownloadUrl.value
+  otaGuide.visible = true
+}
+
+const handleOtaTrigger = (url) => {
+  if (url) openInstallUrl(url)
+}
+
+const handleOtaDownloadFallback = () => {
+  if (otaGuide.downloadUrl) {
+    window.open(otaGuide.downloadUrl, '_blank', 'noopener')
+  }
+}
+
+// Row-level Favorite & Frameless Note handlers (Opus 5.5 spec)
+const handleRowFavoriteVersion = async (ver) => {
+  await upsertFavoriteVersion(ver, '', { silent: true })
+}
+
+const handleRowSaveNote = async ({ ver, note }) => {
+  await upsertFavoriteVersion(ver, note)
+}
+
+const handleRowUnfavoriteVersion = async (ver) => {
+  await unfavoriteVersion(ver)
+}
+
+// Store Sync & Existing Lifecycle
 const syncStateToStore = () => {
- appStore.updateDownloadState('selectedAccountIndex', selectedAccount.value)
- // appid 由 setSelectedApp / watcher 管理，不再由此处同步，避免覆盖 setSelectedApp 刚写入的新值
- appStore.updateDownloadState('appVersionId', appVerId.value)
- appStore.updateDownloadState('availableVersions', versions.value)
- appStore.updateDownloadState('selectedVersionId', selectedVersion.value)
- appStore.updateDownloadState('versionsLoaded', versionsFetched.value)
- appStore.updateDownloadState('showProgressPanel', showProgress.value)
- appStore.updateDownloadState('progressPercentage', progressPercent.value)
- appStore.updateDownloadState('progressMessage', progressStage.value)
- appStore.updateDownloadState('activeDownloadAppId', activeDownloadAppId.value)
- appStore.updateDownloadState('activeDownloadVersionId', activeDownloadVersionId.value)
- appStore.updateDownloadState('activeDownloadAccountEmail', activeDownloadAccountEmail.value)
- appStore.updateDownloadState('searchQuery', searchQuery.value)
- appStore.updateDownloadState('searchResults', searchResults.value)
- appStore.updateDownloadState('searchResultPurchaseStatusMap', searchResultPurchaseStatusMap.value)
+  appStore.updateDownloadState('selectedAccountIndex', selectedAccount.value)
+  appStore.updateDownloadState('appVersionId', appVerId.value)
+  appStore.updateDownloadState('availableVersions', versions.value)
+  appStore.updateDownloadState('selectedVersionId', selectedVersion.value)
+  appStore.updateDownloadState('versionsLoaded', versionsFetched.value)
+  appStore.updateDownloadState('showProgressPanel', showProgress.value)
+  appStore.updateDownloadState('progressPercentage', progressPercent.value)
+  appStore.updateDownloadState('progressMessage', progressStage.value)
+  appStore.updateDownloadState('activeDownloadAppId', activeDownloadAppId.value)
+  appStore.updateDownloadState('activeDownloadVersionId', activeDownloadVersionId.value)
+  appStore.updateDownloadState('activeDownloadAccountEmail', activeDownloadAccountEmail.value)
+  appStore.updateDownloadState('searchQuery', searchQuery.value)
+  appStore.updateDownloadState('searchResults', searchResults.value)
+  appStore.updateDownloadState('searchResultPurchaseStatusMap', searchResultPurchaseStatusMap.value)
 }
 
 const restoreStateFromStore = () => {
- const state = appStore.downloadState
- // 只恢复非 undefined 的值，避免覆盖自动选择的账号
- if (state.selectedAccountIndex !== undefined && state.selectedAccountIndex !== null && state.selectedAccountIndex !== '') {
-  selectedAccount.value = normalizeAccountIndex(state.selectedAccountIndex)
- }
- if (state.appId !== undefined) appid.value = state.appId
- if (state.appVersionId !== undefined) appVerId.value = state.appVersionId
- if (state.availableVersions !== undefined) {
-  versions.value = (Array.isArray(state.availableVersions) ? state.availableVersions : [])
-   .map(normalizeFetchedVersion)
-   .filter(Boolean)
- }
- if (state.selectedVersionId !== undefined) selectedVersion.value = state.selectedVersionId
- if (state.versionsLoaded !== undefined) versionsFetched.value = state.versionsLoaded
- if (state.showProgressPanel !== undefined) showProgress.value = state.showProgressPanel
- if (state.progressPercentage !== undefined) progressPercent.value = state.progressPercentage
- if (state.progressMessage !== undefined) progressStage.value = localizeProgressStage(state.progressMessage)
- if (state.activeDownloadAppId !== undefined) activeDownloadAppId.value = state.activeDownloadAppId || ''
- if (state.activeDownloadVersionId !== undefined) activeDownloadVersionId.value = state.activeDownloadVersionId || ''
- if (state.activeDownloadAccountEmail !== undefined) activeDownloadAccountEmail.value = state.activeDownloadAccountEmail || ''
- downloading.value = !!(showProgress.value && !showActionButtons.value && progressPercent.value < 100)
- if (state.searchQuery !== undefined) searchQuery.value = state.searchQuery || ''
- if (state.searchResults !== undefined) searchResults.value = Array.isArray(state.searchResults) ? state.searchResults : []
- if (state.searchResultPurchaseStatusMap !== undefined) {
-  searchResultPurchaseStatusMap.value = state.searchResultPurchaseStatusMap && typeof state.searchResultPurchaseStatusMap === 'object'
-   ? state.searchResultPurchaseStatusMap
-   : {}
- }
- // 如果没有 selectedApp prop，不恢复关联的 appid/versions 等状态
- if (!props.selectedApp) {
-  appid.value = ''
-  versions.value = []
-  selectedVersion.value = ''
-  versionsFetched.value = false
-  appVerId.value = ''
- }
+  const st = appStore.downloadState
+  if (st.selectedAccountIndex !== undefined && st.selectedAccountIndex !== null && st.selectedAccountIndex !== '') {
+    selectedAccount.value = normalizeAccountIndex(st.selectedAccountIndex)
+  }
+  if (st.appId !== undefined) appid.value = st.appId
+  if (st.appVersionId !== undefined) appVerId.value = st.appVersionId
+  if (st.availableVersions !== undefined) {
+    versions.value = (Array.isArray(st.availableVersions) ? st.availableVersions : [])
+      .map(normalizeFetchedVersion)
+      .filter(Boolean)
+  }
+  if (st.selectedVersionId !== undefined) selectedVersion.value = st.selectedVersionId
+  if (st.versionsLoaded !== undefined) versionsFetched.value = st.versionsLoaded
+  if (st.showProgressPanel !== undefined) showProgress.value = st.showProgressPanel
+  if (st.progressPercentage !== undefined) progressPercent.value = st.progressPercentage
+  if (st.progressMessage !== undefined) progressStage.value = localizeProgressStage(st.progressMessage)
+  if (st.activeDownloadAppId !== undefined) activeDownloadAppId.value = st.activeDownloadAppId || ''
+  if (st.activeDownloadVersionId !== undefined) activeDownloadVersionId.value = st.activeDownloadVersionId || ''
+  if (st.activeDownloadAccountEmail !== undefined) activeDownloadAccountEmail.value = st.activeDownloadAccountEmail || ''
+  downloading.value = !!(showProgress.value && !showActionButtons.value && progressPercent.value < 100)
+  if (st.searchQuery !== undefined) searchQuery.value = st.searchQuery || ''
+  if (st.searchResults !== undefined) searchResults.value = Array.isArray(st.searchResults) ? st.searchResults : []
+  if (st.searchResultPurchaseStatusMap !== undefined) {
+    searchResultPurchaseStatusMap.value = st.searchResultPurchaseStatusMap && typeof st.searchResultPurchaseStatusMap === 'object'
+      ? st.searchResultPurchaseStatusMap
+      : {}
+  }
+  if (!props.selectedApp) {
+    appid.value = ''
+    versions.value = []
+    selectedVersion.value = ''
+    versionsFetched.value = false
+    appVerId.value = ''
+  }
 }
 
-// 跳转到账号标签页
-const goToAccountTab = () => {
- const appStore = useAppStore()
- appStore.activeTab = 'settings'
-}
-
-// Watch for selectedApp changes to auto-fill appid
 watch(() => props.selectedApp, (newApp, oldApp) => {
   const newTrackId = newApp?.trackId ? String(newApp.trackId) : ''
   const oldTrackId = oldApp?.trackId ? String(oldApp.trackId) : ''
-
-  // 只在真正切换应用（trackId 变化）时重置版本状态。
-  // 这样 metadata enrich 二次 setSelectedApp 不会把已加载的版本列表清空。
   if (newTrackId !== oldTrackId) {
     resetVersionStateForAppChange({ loading: true })
     versionNote.value = ''
     loadArchivedAppIds()
   }
-
   appid.value = newTrackId
 }, { immediate: true })
 
-// Watch for account and appid changes to auto-fetch versions
 watch([selectedAccount, appid], ([newAccount, newAppid]) => {
- if (newAccount !== '' && newAccount !== null && newAppid) {
- // 自动查询版本
- debouncedFetchVersions()
- }
+  if (newAccount !== '' && newAccount !== null && newAppid) {
+    debouncedFetchVersions()
+  }
+})
+
+watch(selectedAccount, (newIdx, oldIdx) => {
+  if (newIdx === oldIdx || newIdx === '' || newIdx === null) return
+  const acc = accounts.value[newIdx]
+  if (!acc) return
+  const q = String(searchQuery.value || '').trim()
+  if (q && !parsedDirectAppId.value) {
+    handleSearch()
+  } else if (searchResults.value.length > 0 && acc.token) {
+    refreshSearchResultsPurchaseStatus(searchResults.value, acc.token)
+  }
 })
 
 watch(selectedVersion, () => {
- syncSelectedVersionNote({ force: true })
+  syncSelectedVersionNote({ force: true })
 })
 
 watch(
- [() => props.selectedApp?.trackId, selectedAccount],
- async ([trackId, accountIndex]) => {
- if (!trackId) {
- purchaseStatusText.value = '待检测'
- return
- }
- if (accountIndex === '' || accountIndex === null || accountIndex === undefined) {
- purchaseStatusText.value = '请选择账号后检测'
- return
- }
- await refreshSelectedAppMetadata()
- await refreshPurchaseStatus()
- },
- { immediate: true }
+  [() => props.selectedApp?.trackId, selectedAccount],
+  async ([trackId, accountIndex]) => {
+    if (!trackId) {
+      purchaseStatusText.value = '待检测'
+      return
+    }
+    if (accountIndex === '' || accountIndex === null || accountIndex === undefined) {
+      purchaseStatusText.value = '请选择账号后检测'
+      return
+    }
+    await refreshSelectedAppMetadata()
+    await refreshPurchaseStatus()
+  },
+  { immediate: true }
 )
 
 watch(
- [
-  selectedAccount,
-  appVerId,
-  versions,
-  selectedVersion,
-  versionsFetched,
-  showProgress,
-  progressPercent,
-  progressStage,
-  activeDownloadAppId,
-  activeDownloadVersionId,
-  activeDownloadAccountEmail,
-  searchQuery,
-  searchResults,
-  searchResultPurchaseStatusMap
- ],
- () => syncStateToStore(),
- { deep: true }
+  [
+    selectedAccount,
+    appVerId,
+    versions,
+    selectedVersion,
+    versionsFetched,
+    showProgress,
+    progressPercent,
+    progressStage,
+    activeDownloadAppId,
+    activeDownloadVersionId,
+    activeDownloadAccountEmail,
+    searchQuery,
+    searchResults,
+    searchResultPurchaseStatusMap
+  ],
+  () => syncStateToStore(),
+  { deep: true }
 )
 
 const refreshSelectedAppMetadata = async () => {
- if (!props.selectedApp?.trackId) return
-
-const region = accounts.value[selectedAccount.value]?.region || 'US'
-const needsFill = !props.selectedApp?.formattedPrice || !props.selectedApp?.fileSizeBytes
-if (!needsFill) return
-
-try {
-const { data } = await apiFetch(`${API_BASE}/app-meta?appid=${encodeURIComponent(props.selectedApp.trackId)}&region=${encodeURIComponent(region)}`)
-const app = data?.data
-if (!data.ok || !app) return
-
-appStore.setSelectedApp({
- ...props.selectedApp,
- ...app,
- })
- } catch (error) {
- console.warn('Failed to enrich selected app metadata:', error)
- }
+  if (!props.selectedApp?.trackId) return
+  const region = accounts.value[selectedAccount.value]?.region || 'US'
+  const needsFill = !props.selectedApp?.formattedPrice || !props.selectedApp?.fileSizeBytes
+  if (!needsFill) return
+  try {
+    const { data } = await apiFetch(`${API_BASE}/app-meta?appid=${encodeURIComponent(props.selectedApp.trackId)}&region=${encodeURIComponent(region)}`)
+    const app = data?.data
+    if (!data.ok || !app) return
+    appStore.setSelectedApp({ ...props.selectedApp, ...app })
+  } catch (error) {
+    console.warn('Failed to enrich selected app metadata:', error)
+  }
 }
 
 const downloadCompletedIpa = () => {
   if (!currentVersionDownloadUrl.value) {
-    Toast.warning('下载链接未显示')
+    Toast.warning('下载链接未就绪')
     return
   }
-
   window.open(currentVersionDownloadUrl.value, '_blank', 'noopener')
 }
 
-// Wrapper functions that use composable functionality
 const buyOrClaimSelectedApp = async () => {
   try {
     const price = getSelectedAppPrice()
-
     if (price === null) {
-      Toast.show('价格未知，无法安全领取/购买。请先在搜索结果确认价格信息。')
+      Toast.show('价格未知，请先确认商店信息')
       return
     }
-
     if (price <= 0) {
       const account = await resolveActiveAccount()
       if (!account) return
       await claimSelectedAppInBackground(appid.value, selectedVersion.value)
       return
     }
-
     const appStoreUrl = props.selectedApp?.trackViewUrl || `https://apps.apple.com/app/id${props.selectedApp.trackId}`
     pendingAppStoreCheck.value = true
     purchaseStatusText.value = '等待完成 App Store 购买后自动复检'
-    Toast.info('即将打开 App Store 商品页。完成购买后返回此页，系统会自动重新检测状态。')
+    Toast.info('即将打开 App Store 商品页，购买完成后返回会自动复检状态')
     openExternalUrl(appStoreUrl)
   } catch (error) {
     Toast.error(error.message || '操作失败')
   }
-}
-
-const installDownloadedIpa = async () => {
- if (!currentVersionInstallUrl.value) {
-  Toast.warning('安装链接未生成')
-  return
- }
-
- const isHttpsEnvironment = window.location.protocol === 'https:'
- const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
-
- if (!isHttpsEnvironment && !isLocalhost) {
-  const action = await Confirm.show({ title: '无法开始 OTA 安装', message: '按 OpenList / Oplist 的现成方案，OTA 安装必须使用 HTTPS + 有效证书；当前环境不是 HTTPS，iOS 不会响应安装。您现在可以先直接下载 IPA，或改用 HTTPS 域名后再试。' }).then(
-   () => 'download',
-   () => 'cancel'
-  ).catch(
-   (action) => action === 'cancel' ? 'cancel' : 'close'
-  )
-
-  if (action === 'download') {
-  downloadCompletedIpa()
-  }
-  return
- }
-
- if (isHttpsEnvironment) {
-  Toast.success('正在打开安装链接...')
-  openInstallUrl(currentVersionInstallUrl.value)
- } else if (isLocalhost) {
-  const confirmed = await Confirm.show({ title: '安装前检查', message: '当前是 localhost 环境。按 OpenList / Oplist 文档，OTA 安装需要 HTTPS + 有效证书；localhost 基本不会成功。若你只是想继续试一把可以继续，否则请先切到 HTTPS 域名。' }).then(() => true).catch(() => false)
-
-  if (confirmed) {
-   openInstallUrl(currentVersionInstallUrl.value)
-  }
- }
 }
 
 const startInstallFlow = async () => {
@@ -723,611 +1046,554 @@ const directLinkDownload = async (autoPurchase = false) => {
 }
 
 const handleAppStoreReturn = async () => {
- if (document.hidden || !pendingAppStoreCheck.value || checkingPurchaseStatus.value) return
- pendingAppStoreCheck.value = false
-
- // Use composable's refreshPurchaseStatus
- await refreshPurchaseStatus(appid.value, selectedVersion.value)
+  if (document.hidden || !pendingAppStoreCheck.value || checkingPurchaseStatus.value) return
+  pendingAppStoreCheck.value = false
+  await refreshPurchaseStatus(appid.value, selectedVersion.value)
 }
 
 onMounted(() => {
- loadAccounts()
- loadArchivedAppIds()
- loadDownloadedIpaFiles()
- restoreStateFromStore()
- 
- // 检测当前环境
- isHttps.value = window.location.protocol === 'https:'
- currentProtocol.value = window.location.protocol
- 
- window.addEventListener('focus', handleAppStoreReturn)
- window.addEventListener('pageshow', handleAppStoreReturn)
- document.addEventListener('visibilitychange', handleAppStoreReturn)
- 
- console.log(`[Environment] Protocol: ${currentProtocol.value}, HTTPS: ${isHttps.value}`)
+  loadAccounts()
+  loadArchivedAppIds()
+  loadDownloadedIpaFiles()
+  restoreStateFromStore()
+  isHttps.value = window.location.protocol === 'https:'
+  currentProtocol.value = window.location.protocol
+  window.addEventListener('focus', handleAppStoreReturn)
+  window.addEventListener('pageshow', handleAppStoreReturn)
+  document.addEventListener('visibilitychange', handleAppStoreReturn)
 })
 
 onActivated(() => {
- loadArchivedAppIds()
- loadDownloadedIpaFiles()
+  loadArchivedAppIds()
+  loadDownloadedIpaFiles()
 })
 
 onBeforeUnmount(() => {
- window.removeEventListener('focus', handleAppStoreReturn)
- window.removeEventListener('pageshow', handleAppStoreReturn)
- document.removeEventListener('visibilitychange', handleAppStoreReturn)
+  window.removeEventListener('focus', handleAppStoreReturn)
+  window.removeEventListener('pageshow', handleAppStoreReturn)
+  document.removeEventListener('visibilitychange', handleAppStoreReturn)
 })
 </script>
 
 <style scoped>
-/* ===== Orbit v3 Home Page ===== */
-
-/* Page structure */
-.home-page {
+.explore-shell {
   flex: 1;
   min-height: 0;
-  overflow: hidden;
+  height: 100%;
   display: flex;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.explore-shell--mobile {
   flex-direction: column;
 }
 
-.home-page__fixed {
-  flex-shrink: 0;
-  padding-top: max(var(--space-5), env(safe-area-inset-top));
-  background: var(--color-bg);
+.explore-shell--desktop {
+  flex-direction: row;
 }
 
-.home-page__results {
+.explore-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.explore-shell--desktop .explore-pane {
+  flex: 0 0 396px;
+  border-right: 0.5px solid var(--separator-hairline);
+}
+
+/* Frosted Header & Search */
+.explore-nav {
+  flex-shrink: 0;
+  padding: max(12px, env(safe-area-inset-top, 0px)) 16px 12px;
+  background: var(--material-bar);
+  -webkit-backdrop-filter: var(--blur-bar);
+  backdrop-filter: var(--blur-bar);
+  border-bottom: 0.5px solid var(--separator-hairline);
+  position: relative;
+  z-index: 25;
+}
+
+.explore-shell--desktop .explore-nav {
+  padding: 16px 16px 12px;
+  background: var(--bg-canvas);
+  backdrop-filter: none;
+  border-bottom: none;
+}
+
+.explore-nav__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.explore-ltitle {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--label-1);
+}
+
+.explore-stitle {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--label-1);
+}
+
+.explore-nav__desk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.explore-desk-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--label-1);
+}
+
+.explore-desk-kbd {
+  font-size: 11px;
+  color: var(--label-3);
+}
+
+.explore-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.explore-search {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  border-radius: var(--r-sm);
+  background: var(--fill-3);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 10px;
+}
+
+.explore-search__icon {
+  width: 15px;
+  height: 15px;
+  color: var(--label-2);
+  flex-shrink: 0;
+}
+
+.explore-search__input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  outline: none;
+  color: var(--label-1);
+  font-size: 14px;
+}
+
+.explore-search__input::placeholder {
+  color: var(--label-2);
+}
+
+.explore-search__clear {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 99px;
+  background: var(--fill-1);
+  color: var(--bg-surface);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.explore-cancel-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent-ink);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 4px 2px;
+  flex-shrink: 0;
+}
+
+.explore-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
-.home-page__results-inner {
-  padding-bottom: 24px;
-}
-
-.home-page__title {
- font-size: 26px;
- font-weight: 700;
- color: var(--color-text);
- line-height: 1.3;
- margin-bottom: 16px;
-}
-
-.home-page__stats {
- display: flex;
- gap: 10px;
- margin-bottom: 20px;
-}
-
-.home-page__search-wrap {
- margin-bottom: 20px;
-}
-
-/* Fused variants: search input top corners square */
-.search-input--fused-top :deep(.mobile-input__wrapper) {
- border-radius: 14px 14px 0 0;
-}
-
-/* Search mode toggle */
-.search-mode-row {
- display: flex;
- align-items: center;
- gap: 12px;
- flex-wrap: wrap;
- margin-bottom: 8px;
-}
-
-/* Search results count */
-.search-results-count {
- font-size: 12px;
- font-weight: 500;
- color: var(--color-text-muted);
- margin-bottom: 8px;
-}
-
-/* Search results hint */
-.search-results-hint {
- text-align: center;
- padding: 20px 0;
- font-size: 12px;
- color: var(--color-text-tertiary);
-}
-
-/* Search results list */
-.search-results-list {
+.explore-scroll__inner {
+  padding: 14px 16px 28px;
   display: flex;
   flex-direction: column;
+  gap: 16px;
+}
+
+.explore-block {
+  display: flex;
+  flex-direction: column;
+}
+
+.explore-text-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent-ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+/* S0 Active Task Bar */
+.active-strip {
+  width: 100%;
+  border: none;
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  color: var(--label-1);
+}
+
+.active-strip__left {
+  display: flex;
+  align-items: center;
   gap: 8px;
-  padding-bottom: 4px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
+  font-size: 13.5px;
+  font-weight: 600;
 }
 
-/* Search result item card */
-.result-item {
- display: flex;
- align-items: center;
- gap: 12px;
- padding: 12px;
- border-radius: 14px;
- background: var(--color-surface-muted);
- border: 1px solid var(--color-border);
- cursor: pointer;
- transition: background 0.2s ease;
- text-align: left;
- width: 100%;
- touch-action: manipulation;
- -webkit-tap-highlight-color: transparent;
- user-select: none;
- -webkit-user-select: none;
+.active-mini-tag {
+  border: none;
+  border-radius: var(--r-pill);
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
 }
 
-.result-item:active {
- background: var(--color-border-light);
+.active-mini-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--success);
+  flex-shrink: 0;
 }
 
-/* ===== Skeleton loading ===== */
-@keyframes skeleton-shimmer {
-  0% { background-position: -200% 0; }
-  100% { background-position: 200% 0; }
+/* S0 Recent Local IPA Horizontal Rail */
+.recent-rail {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 2px 4px;
 }
-.result-item--skeleton {
+
+.recent-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.recent-tile {
+  width: 72px;
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  color: var(--label-1);
+}
+
+.recent-tile__icon {
+  width: 56px !important;
+  height: 56px !important;
+  border-radius: 13px !important;
+}
+
+.recent-tile__name {
+  width: 100%;
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.recent-tile__ver {
+  font-size: 10px;
+  color: var(--label-3);
+}
+
+/* S1 History Rows */
+.history-row {
+  width: 100%;
+  min-height: 44px;
+  border: none;
+  background: transparent;
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  color: var(--label-1);
+  text-align: left;
+  position: relative;
+}
+
+.history-row + .history-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 38px;
+  right: 0;
+  height: 0.5px;
+  background: var(--separator-hairline);
+}
+
+.history-row:active,
+.history-row:hover {
+  background: var(--fill-4);
+}
+
+.history-row__icon {
+  width: 14px;
+  height: 14px;
+  color: var(--label-3);
+  flex-shrink: 0;
+}
+
+.history-row__text {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-row__chev {
+  width: 14px;
+  height: 14px;
+  color: var(--label-3);
+  flex-shrink: 0;
+}
+
+/* S2 Direct App ID Card & Empty Cards */
+.direct-card,
+.explore-empty-card {
+  padding: 20px 18px;
+  text-align: center;
+}
+
+.direct-card__title,
+.explore-empty-card__title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--label-1);
+}
+
+.direct-card__desc,
+.explore-empty-card__desc {
+  font-size: 13px;
+  color: var(--label-2);
+  margin: 6px 0 16px;
+  line-height: 1.5;
+}
+
+.explore-primary-btn {
+  width: 100%;
+  height: 44px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 14.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.explore-subtle-hint {
+  text-align: center;
+  padding: 28px 16px;
+  font-size: 13px;
+  color: var(--label-2);
+}
+
+/* S3 App Store Result Rows */
+.res-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  cursor: pointer;
+  position: relative;
+  transition: background var(--dur-fast) ease;
+}
+
+.res-row + .res-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 78px;
+  right: 0;
+  height: 0.5px;
+  background: var(--separator-hairline);
+}
+
+.res-row:hover {
+  background: var(--fill-4);
+}
+
+.res-row.is-selected {
+  background: var(--accent-tint);
+}
+
+.res-row__icon {
+  width: 52px !important;
+  height: 52px !important;
+  border-radius: 12px !important;
+  flex-shrink: 0;
+}
+
+.res-row__body {
+  flex: 1;
+  min-width: 0;
+}
+
+.res-row__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--label-1);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.res-row__sub {
+  font-size: 12.5px;
+  color: var(--label-2);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.res-row__meta {
+  font-size: 11.5px;
+  color: var(--label-3);
+  margin-top: 2px;
+}
+
+/* Trailing Single Decision Pill (44pt hit area via ::before) */
+.dec-pill {
+  position: relative;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  border: none;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: transform var(--dur-fast) var(--ease-ios);
+}
+
+.dec-pill::before {
+  content: '';
+  position: absolute;
+  inset: -7px -6px;
+}
+
+.dec-pill:active {
+  transform: scale(0.95);
+}
+
+.dec-pill--primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.dec-pill--tinted {
+  background: var(--fill-3);
+  color: var(--accent-ink);
+}
+
+.dec-pill--muted {
+  background: var(--fill-4);
+  color: var(--label-3);
+  font-weight: 600;
+}
+
+.dec-pill--paid {
+  background: transparent;
+  border: 1px solid var(--separator-opaque);
+  color: var(--label-2);
+  font-weight: 600;
+}
+
+/* Skeletons */
+.res-row--skeleton {
   pointer-events: none;
 }
-.result-item--skeleton .skeleton,
-.search-history .skeleton {
-  background: linear-gradient(
-    90deg,
-    var(--color-surface-muted) 25%,
-    var(--color-border-light) 50%,
-    var(--color-surface-muted) 75%
-  );
-  background-size: 200% 100%;
-  animation: skeleton-shimmer 1.5s ease-in-out infinite;
+
+.sk-box {
+  background: var(--fill-3);
   border-radius: 6px;
+  animation: sk-pulse 1.4s ease-in-out infinite;
 }
-.skeleton--icon {
+
+.sk-icon {
   width: 52px;
   height: 52px;
   border-radius: 12px;
   flex-shrink: 0;
 }
-.result-item__info--skeleton {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.skeleton--line {
-  height: 14px;
-  border-radius: 4px;
-}
-.skeleton--title {
-  width: 60%;
-  height: 16px;
-}
-.skeleton--sub {
-  width: 40%;
-}
-.skeleton--tags {
-  display: flex;
-  gap: 6px;
-  margin-top: 4px;
-}
-.skeleton--tag {
-  width: 52px;
-  height: 18px;
-  border-radius: 9px;
+
+.sk-line-1 {
+  width: 58%;
+  height: 15px;
+  margin-bottom: 7px;
 }
 
-/* ===== Search history ===== */
-.search-history {
-  padding: 12px 0;
-}
-.search-history__header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-.search-history__title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--color-text-secondary);
-}
-.search-history__clear {
-  font-size: 12px;
-  color: var(--color-text-tertiary);
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: 4px 8px;
-  border-radius: 4px;
-  touch-action: manipulation;
-  -webkit-tap-highlight-color: transparent;
-  user-select: none;
-  -webkit-user-select: none;
-}
-.search-history__clear:hover {
-  color: var(--color-text-secondary);
-  background: var(--color-surface-muted);
-}
-.search-history__tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.search-history__tag {
-  font-size: 12px;
-  padding: 6px 12px;
-  border-radius: 16px;
-  background: var(--color-surface-muted);
-  border: 1px solid var(--color-border);
-  color: var(--color-text-secondary);
-  cursor: pointer;
-  transition: background 0.15s ease;
-  touch-action: manipulation;
-  -webkit-tap-highlight-color: transparent;
-  user-select: none;
-  -webkit-user-select: none;
-}
-.search-history__tag:hover {
-  background: var(--color-border-light);
+.sk-line-2 {
+  width: 82%;
+  height: 12px;
 }
 
-.result-item__icon {
- width: 52px;
- height: 52px;
- border-radius: 12px;
- object-fit: cover;
- flex-shrink: 0;
+.sk-pill {
+  width: 58px;
+  height: 30px;
+  border-radius: 99px;
 }
 
-.result-item__info {
- flex: 1;
- min-width: 0;
+@keyframes sk-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
 }
-
-.result-item__name {
- font-size: 15px;
- font-weight: 600;
- color: var(--color-text);
- line-height: 1.3;
- overflow: hidden;
- text-overflow: ellipsis;
- white-space: nowrap;
-}
-
-.result-item__dev {
- font-size: 12px;
- color: var(--color-text-muted);
- margin-top: 1px;
- overflow: hidden;
- text-overflow: ellipsis;
- white-space: nowrap;
-}
-
-.result-item__meta {
- display: flex;
- flex-wrap: wrap;
- gap: 6px;
- margin-top: 4px;
-}
-
-.result-item__tag {
- font-size: 11px;
- padding: 2px 8px;
- border-radius: 4px;
- background: var(--color-bg-tag);
- color: var(--color-text-muted);
- line-height: 1.3;
-}
-
-.result-item__tag--success {
-  background: var(--color-success-soft);
-  color: var(--color-primary);
-}
-
-.result-item__tag--price {
-  background: var(--color-blue-soft);
-  color: var(--color-blue);
-}
-
-.result-item__tag--info {
-  background: var(--color-blue-soft);
-  color: var(--color-blue);
-}
-
-.result-item__tag--warning {
-  background: var(--color-warning-soft);
-  color: var(--color-warning-hover);
-}
-
-.result-item__tag--danger {
-  background: var(--color-danger-soft);
-  color: var(--color-danger-hover);
-}
-
-.result-item__tag--muted {
-  background: var(--color-bg-tag);
-  color: var(--color-text-muted);
-}
-
-.result-item__fav {
- flex-shrink: 0;
- min-width: 32px;
- height: 32px;
- display: inline-flex;
- align-items: center;
- justify-content: center;
- gap: 4px;
- padding: 0 8px;
- border: none;
- background: transparent;
- color: var(--color-text-tertiary);
- cursor: pointer;
- border-radius: 8px;
- transition: color 0.2s ease;
- touch-action: manipulation;
- -webkit-tap-highlight-color: transparent;
- user-select: none;
- -webkit-user-select: none;
- position: relative;
-}
-
-@media (pointer: coarse) {
-  .result-item__fav::before {
-    content: '';
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    min-width: 44px;
-    min-height: 44px;
-    width: 100%;
-    height: 100%;
-  }
-}
-
-.result-item__fav-count {
- font-size: 11px;
- line-height: 1;
- font-weight: 700;
- min-width: 10px;
- text-align: center;
-}
-
-.result-item__fav.active {
- color: var(--color-warning);
-}
-
-.result-item__fav:hover {
- color: var(--color-warning);
-}
-
-/* Selected app card */
-.selected-app-card {
- border-radius: 14px;
- background: var(--color-surface);
- border: 1px solid var(--color-border);
-}
-
-.selected-app-badges {
- display: flex;
- flex-wrap: wrap;
- gap: 8px;
-}
-
-.selected-app-badge,
-.region-badge,
-.region-badge-mini {
- display: inline-flex;
- align-items: center;
- padding: 4px 8px;
- border-radius: 6px;
- border: 1px solid var(--color-border);
- font-size: 11px;
- line-height: 1;
- color: var(--color-text-muted);
- background: transparent;
-}
-
-/* Action buttons */
-.account-quick-select {
- width: 320px;
- max-width: 100%;
-}
-
-.account-option-row {
- display: flex;
- align-items: center;
- gap: 8px;
- width: 100%;
- min-width: 0;
-}
-
-.account-option-email {
- flex: 1;
- min-width: 0;
- overflow: hidden;
- text-overflow: ellipsis;
- white-space: nowrap;
-}
-
-/* Action buttons */
-.action-button {
- border-radius: 8px;
- font-weight: 500;
- height: 44px;
-}
-
-.download-action-row {
- display: flex;
- gap: 8px;
- width: 100%;
-}
-
-.favorite-button {
- min-width: 100px;
-}
-
-.download-action-primary {
- flex: 1;
-}
-
-/* Empty state */
-.empty-state-home {
- display: flex;
- flex-direction: column;
- align-items: center;
- justify-content: center;
- padding: 48px 24px;
- text-align: center;
- margin-top: 40px;
-}
-
-.empty-state-home__icon {
- font-size: 48px;
- margin-bottom: 16px;
- opacity: 0.4;
-}
-
-.empty-state-home__title {
- font-size: 16px;
- font-weight: 600;
- color: var(--color-text);
- margin-bottom: 6px;
-}
-
-.empty-state-home__desc {
- font-size: 13px;
- color: var(--color-text-muted);
- line-height: 1.5;
-}
-
-/* Search input overrides */
-/* Search input focused state - matching design mockup */
-.search-input :deep(.mobile-input__wrapper.is-focused) {
-  border-color: var(--color-primary) !important;
-  box-shadow: var(--shadow-search-focus);
-}
-
-/* Search icon sizing per design spec (18x18) */
-.search-input :deep(.mobile-input__prefix svg),
-.search-input :deep(.mobile-input__prefix i) {
- width: 18px;
- height: 18px;
-}
-
-/* Form select */
-.form-select {
- border-radius: 10px;
-}
-
-/* Responsive */
-@media (max-width: 767px) {
- .search-mode-row {
-  gap: 12px;
- }
-
- .download-action-row {
-  flex-direction: column;
- }
-
- .favorite-button,
- .download-action-primary {
-  width: 100%;
- }
-
- .action-button {
-  height: 44px;
- }
-}
-
-/* ===== Dark Mode ===== */
-.dark .home-page__title {
- color: var(--color-text);
-}
-
-.dark .result-item {
- background: var(--color-surface);
- border-color: var(--color-surface-muted);
-}
-
-.dark .result-item:active {
- background: var(--color-surface-muted);
-}
-
-.dark .result-item__name {
- color: var(--color-text);
-}
-
-.dark .result-item__tag {
- background: var(--color-surface-muted);
- color: var(--color-text-muted);
-}
-
-.dark .selected-app-card {
- background: var(--color-surface);
- border-color: var(--color-surface-muted);
-}
-
-.dark .selected-app-badge,
-.dark .region-badge,
-.dark .region-badge-mini {
- border-color: var(--color-surface-muted);
- color: var(--color-text-muted);
-}
-
-
-.dark .result-item__fav {
- color: var(--color-text-tertiary);
-}
-
-.dark .result-item__fav.active,
-.dark .result-item__fav:hover {
- color: var(--color-warning);
-}
-
-.dark .empty-state-home__title {
- color: var(--color-text);
-}
-
-.dark .empty-state-home__desc {
- color: var(--color-text-muted);
-}
-
-.dark .search-results-hint {
-  color: var(--color-text-tertiary);
-}
-
-.dark .account-select-bar {
-  background: var(--color-surface-muted);
-  border-color: var(--color-surface-muted);
-}
-
-.dark .account-alert {
-  background: var(--color-surface-muted);
-  border-color: var(--color-surface-muted);
-}
-
-.dark .result-item__dev {
-  color: var(--color-text-muted);
-}
-
-.dark .search-results-count {
-  color: var(--color-text-muted);
-}
-
-.dark .account-alert .text-txt {
-  color: var(--color-text);
-}
-
-.dark .account-alert .text-txt-secondary {
-  color: var(--color-text-muted);
-}
-
 </style>
-
