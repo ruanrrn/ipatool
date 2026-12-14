@@ -59,9 +59,11 @@
             v-if="isDesktopMode"
             class="ota-qr-section"
           >
-            <div class="ota-qr-frame">
+            <div
+              v-if="qrData.path"
+              class="ota-qr-frame"
+            >
               <svg
-                v-if="qrData.path"
                 class="ota-qr-svg"
                 :viewBox="`0 0 ${qrData.size} ${qrData.size}`"
                 shape-rendering="crispEdges"
@@ -73,8 +75,15 @@
                 />
               </svg>
             </div>
+            <div
+              v-else
+              class="ota-alert ota-alert--warn"
+            >
+              <strong>安装链接过长，无法生成二维码</strong>
+              <p>请点击下方「复制安装链接」发送到手机 Safari 打开，或直接下载 IPA 文件。</p>
+            </div>
             <p class="ota-qr-hint">
-              用 iPhone 相机扫码，在 Safari 中点击确认即可安装到设备
+              {{ qrData.path ? '用 iPhone 相机扫码，在 Safari 中点击确认即可安装到设备' : '将安装链接发送至 iPhone Safari 打开即可完成 OTA 安装' }}
             </p>
             <div class="ota-actions">
               <button
@@ -431,9 +440,9 @@ watch(() => props.modelValue, (open) => {
 }
 
 .ota-qr-frame {
-  width: 184px;
-  height: 184px;
-  padding: 12px;
+  width: 216px;
+  height: 216px;
+  padding: 14px;
   border-radius: 16px;
   background: var(--color-white);
   color: var(--palette-accent-black);

@@ -90,8 +90,8 @@ export function useDownloadArchiveFavorites({
   }
 
   // Row-level favorite / upsert note for any specific version (Opus 5.5 Reminders workflow)
-  const upsertFavoriteVersion = async (ver, noteText = null, { silent = false } = {}) => {
-    const app = selectedApp.value
+  const upsertFavoriteVersion = async (ver, noteText = null, { silent = false, appOverride = null } = {}) => {
+    const app = appOverride || selectedApp.value
     if (!app?.trackId) return false
     const appId = String(app.trackId)
     const versionId = typeof ver === 'string' ? ver : getVersionId(ver)
@@ -139,7 +139,7 @@ export function useDownloadArchiveFavorites({
       else delete nextNotes[versionId]
       archivedVersionNotes.value = nextNotes
 
-      if (String(selectedVersion.value) === versionId) {
+      if (String(selectedApp.value?.trackId || '') === appId && String(selectedVersion.value) === versionId) {
         versionNote.value = cleanNote
       }
 
@@ -153,7 +153,7 @@ export function useDownloadArchiveFavorites({
     }
   }
 
-  // Row-level unfavorite with 4s Undo Toast restoring both favorite & note snapshot
+  // Row-level unfavorite with 4s Undo Toast restoring against the captured original app snapshot
   const unfavoriteVersion = async (ver) => {
     const app = selectedApp.value
     if (!app?.trackId) return false
@@ -164,6 +164,16 @@ export function useDownloadArchiveFavorites({
       : getVersionLabel(ver, app.version || versionId)
     if (!versionId) return false
 
+    const appSnapshot = {
+      trackId: appId,
+      trackName: app.trackName || `App ID: ${appId}`,
+      artworkUrl100: app.artworkUrl100 || null,
+      artworkUrl60: app.artworkUrl60 || null,
+      bundleId: app.bundleId || null,
+      artistName: app.artistName || null,
+      version: app.version || ''
+    }
+    const verSnapshot = typeof ver === 'object' && ver !== null ? { ...ver } : versionId
     const noteSnapshot = archivedVersionNotes.value[versionId] || ''
     try {
       const { data } = await apiFetch(
@@ -183,7 +193,7 @@ export function useDownloadArchiveFavorites({
       delete nextNotes[versionId]
       archivedVersionNotes.value = nextNotes
 
-      if (String(selectedVersion.value) === versionId) {
+      if (String(selectedApp.value?.trackId || '') === appId && String(selectedVersion.value) === versionId) {
         versionNote.value = ''
       }
 
@@ -194,7 +204,10 @@ export function useDownloadArchiveFavorites({
         action: {
           label: '撤销',
           onClick: () => {
-            upsertFavoriteVersion(ver, noteSnapshot, { silent: true }).then((ok) => {
+            upsertFavoriteVersion(verSnapshot, noteSnapshot, {
+              silent: true,
+              appOverride: appSnapshot
+            }).then((ok) => {
               if (ok) Toast.success('已恢复收藏与备注')
             })
           }

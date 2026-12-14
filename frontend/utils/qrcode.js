@@ -1,5 +1,5 @@
-// Minimal, standards-compliant QR Code generator (Byte mode, ECC-L, Versions 1..10)
-// Produces an SVG path string so Desktop OTA Install sheets render crisp scannable QR codes.
+// Standards-compliant ISO/IEC 18004 QR Code generator (Byte mode, ECC-L, Versions 1..40, up to 2,953 bytes)
+// Produces an SVG path string so Desktop OTA Install sheets render crisp scannable QR codes without truncation.
 
 const GF_EXP = new Uint8Array(512)
 const GF_LOG = new Uint8Array(256)
@@ -44,21 +44,21 @@ function rsRemainder(data, ecCount) {
   return buf.slice(data.length)
 }
 
-// [version, totalCodewords, ecPerBlock, numBlocksGroup1, dataPerBlock1, numBlocksGroup2, dataPerBlock2, alignCoords]
-const VERSION_TABLE = [
-  null,
-  [1, 26, 7, 1, 19, 0, 0, []],
-  [2, 44, 10, 1, 34, 0, 0, [6, 18]],
-  [3, 70, 15, 1, 55, 0, 0, [6, 22]],
-  [4, 100, 20, 1, 80, 0, 0, [6, 26]],
-  [5, 134, 26, 1, 108, 0, 0, [6, 30]],
-  [6, 172, 18, 2, 68, 0, 0, [6, 34]],
-  [7, 196, 20, 2, 78, 0, 0, [6, 22, 38]],
-  [8, 242, 24, 2, 97, 0, 0, [6, 24, 42]],
-  [9, 292, 30, 2, 116, 0, 0, [6, 26, 46]],
-  [10, 346, 18, 2, 68, 2, 69, [6, 28, 50]],
-  [11, 404, 20, 4, 81, 0, 0, [6, 30, 54]],
-  [12, 466, 24, 2, 92, 2, 93, [6, 32, 58]]
+// ISO/IEC 18004 Table 9 — ECC Level L (1-indexed for Versions 1..40)
+const ECC_CODEWORDS_PER_BLOCK_L = [
+  -1,
+  7, 10, 15, 20, 26, 18, 20, 24, 30, 18,
+  20, 24, 26, 30, 22, 24, 28, 30, 28, 28,
+  28, 28, 30, 30, 26, 28, 30, 30, 30, 30,
+  30, 30, 30, 30, 30, 30, 30, 30, 30, 30
+]
+
+const NUM_ERROR_CORRECTION_BLOCKS_L = [
+  -1,
+  1, 1, 1, 1, 1, 2, 2, 2, 2, 4,
+  4, 4, 4, 4, 6, 6, 6, 6, 7, 8,
+  8, 9, 9, 10, 12, 12, 12, 13, 14, 15,
+  16, 17, 18, 19, 19, 20, 21, 22, 24, 25
 ]
 
 // Format bits for ECC-L (01) and Mask 0..7, pre-masked with 101010000010010
@@ -66,35 +66,152 @@ const FORMAT_BITS_L = [
   0x77c4, 0x72f3, 0x7daa, 0x789d, 0x662f, 0x6318, 0x6c41, 0x6976
 ]
 
-const VERSION_INFO_BITS = {
-  7: 0x07c94,
-  8: 0x085bc,
-  9: 0x09a99,
-  10: 0x0a4d3,
-  11: 0x0bbf6,
-  12: 0x0c762
+const MASK_FNS = [
+  (r, c) => (r + c) % 2 === 0,
+  (r) => r % 2 === 0,
+  (_, c) => c % 3 === 0,
+  (r, c) => (r + c) % 3 === 0,
+  (r, c) => (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0,
+  (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
+  (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0,
+  (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0
+]
+
+function numRawDataModules(version) {
+  let result = (16 * version + 128) * version + 64
+  if (version >= 2) {
+    const numAlign = Math.floor(version / 7) + 2
+    result -= (25 * numAlign - 10) * numAlign - 55
+    if (version >= 7) result -= 36
+  }
+  return result
+}
+
+function getAlignmentCoords(version) {
+  if (version === 1) return []
+  const numAlign = Math.floor(version / 7) + 2
+  const size = version * 4 + 17
+  const step = version === 32
+    ? 26
+    : Math.ceil((size - 13) / (numAlign * 2 - 2)) * 2
+  const coords = [6]
+  for (let pos = size - 7; coords.length < numAlign; pos -= step) {
+    coords.splice(1, 0, pos)
+  }
+  return coords
+}
+
+function getVersionInfoBits(version) {
+  let rem = version
+  for (let i = 0; i < 12; i += 1) {
+    rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25)
+  }
+  return (version << 12) | rem
+}
+
+function getVersionSpec(version) {
+  const totalCodewords = Math.floor(numRawDataModules(version) / 8)
+  const ecPerBlock = ECC_CODEWORDS_PER_BLOCK_L[version]
+  const numBlocks = NUM_ERROR_CORRECTION_BLOCKS_L[version]
+  const totalData = totalCodewords - ecPerBlock * numBlocks
+  const b2 = totalCodewords % numBlocks
+  const b1 = numBlocks - b2
+  const d1 = Math.floor(totalData / numBlocks)
+  const d2 = b2 > 0 ? d1 + 1 : 0
+  return { version, totalCodewords, totalData, ecPerBlock, b1, d1, b2, d2 }
+}
+
+function evaluatePenalty(grid, size) {
+  let penalty = 0
+  let darkCount = 0
+
+  // Rule 1 (adjacent same-color runs >= 5) + Rule 3 (finder-like 1:1:3:1:1 patterns)
+  for (let r = 0; r < size; r += 1) {
+    let runColor = -1
+    let runLen = 0
+    for (let c = 0; c < size; c += 1) {
+      const cell = grid[r][c]
+      if (cell === 1) darkCount += 1
+      if (cell === runColor) {
+        runLen += 1
+      } else {
+        if (runLen >= 5) penalty += 3 + (runLen - 5)
+        runColor = cell
+        runLen = 1
+      }
+      if (c + 10 < size) {
+        const a = grid[r][c] === 1 && grid[r][c + 1] === 0 && grid[r][c + 2] === 1 && grid[r][c + 3] === 1 &&
+          grid[r][c + 4] === 1 && grid[r][c + 5] === 0 && grid[r][c + 6] === 1 &&
+          grid[r][c + 7] === 0 && grid[r][c + 8] === 0 && grid[r][c + 9] === 0 && grid[r][c + 10] === 0
+        const b = grid[r][c] === 0 && grid[r][c + 1] === 0 && grid[r][c + 2] === 0 && grid[r][c + 3] === 0 &&
+          grid[r][c + 4] === 1 && grid[r][c + 5] === 0 && grid[r][c + 6] === 1 && grid[r][c + 7] === 1 &&
+          grid[r][c + 8] === 1 && grid[r][c + 9] === 0 && grid[r][c + 10] === 1
+        if (a || b) penalty += 40
+      }
+    }
+    if (runLen >= 5) penalty += 3 + (runLen - 5)
+  }
+
+  for (let c = 0; c < size; c += 1) {
+    let runColor = -1
+    let runLen = 0
+    for (let r = 0; r < size; r += 1) {
+      const cell = grid[r][c]
+      if (cell === runColor) {
+        runLen += 1
+      } else {
+        if (runLen >= 5) penalty += 3 + (runLen - 5)
+        runColor = cell
+        runLen = 1
+      }
+      if (r + 10 < size) {
+        const a = grid[r][c] === 1 && grid[r + 1][c] === 0 && grid[r + 2][c] === 1 && grid[r + 3][c] === 1 &&
+          grid[r + 4][c] === 1 && grid[r + 5][c] === 0 && grid[r + 6][c] === 1 &&
+          grid[r + 7][c] === 0 && grid[r + 8][c] === 0 && grid[r + 9][c] === 0 && grid[r + 10][c] === 0
+        const b = grid[r][c] === 0 && grid[r + 1][c] === 0 && grid[r + 2][c] === 0 && grid[r + 3][c] === 0 &&
+          grid[r + 4][c] === 1 && grid[r + 5][c] === 0 && grid[r + 6][c] === 1 && grid[r + 7][c] === 1 &&
+          grid[r + 8][c] === 1 && grid[r + 9][c] === 0 && grid[r + 10][c] === 1
+        if (a || b) penalty += 40
+      }
+    }
+    if (runLen >= 5) penalty += 3 + (runLen - 5)
+  }
+
+  // Rule 2 (2x2 monochrome blocks)
+  for (let r = 0; r < size - 1; r += 1) {
+    for (let c = 0; c < size - 1; c += 1) {
+      const v = grid[r][c]
+      if (v === grid[r][c + 1] && v === grid[r + 1][c] && v === grid[r + 1][c + 1]) {
+        penalty += 3
+      }
+    }
+  }
+
+  // Rule 4 (dark module balance around 50%)
+  const total = size * size
+  const k = Math.floor(Math.abs(darkCount * 20 - total * 10) / total)
+  penalty += k * 10
+  return penalty
 }
 
 export function generateQrMatrix(text) {
   const bytes = new TextEncoder().encode(String(text || ''))
   let spec = null
-  for (let v = 1; v < VERSION_TABLE.length; v += 1) {
-    const row = VERSION_TABLE[v]
-    const dataCap = row[3] * row[4] + row[5] * row[6]
+  for (let v = 1; v <= 40; v += 1) {
+    const candidate = getVersionSpec(v)
     const lenBits = v < 10 ? 8 : 16
     const neededBytes = Math.ceil((4 + lenBits + bytes.length * 8) / 8)
-    if (neededBytes <= dataCap) {
-      spec = row
+    if (neededBytes <= candidate.totalData) {
+      spec = candidate
       break
     }
   }
   if (!spec) {
-    // Truncate extremely long URLs gracefully to max v12 capacity
-    return generateQrMatrix(String(text || '').slice(0, 320))
+    throw new RangeError(`QR payload exceeds Version 40 capacity (${bytes.length} bytes > 2953 bytes)`)
   }
 
-  const [version, , ecPerBlock, b1, d1, b2, d2, alignCoords] = spec
-  const totalData = b1 * d1 + b2 * d2
+  const { version, totalData, ecPerBlock, b1, d1, b2, d2 } = spec
+  const alignCoords = getAlignmentCoords(version)
   const bits = []
   const pushBits = (val, len) => {
     for (let i = len - 1; i >= 0; i -= 1) bits.push((val >>> i) & 1)
@@ -147,10 +264,10 @@ export function generateQrMatrix(text) {
   }
 
   const size = version * 4 + 17
-  const grid = Array.from({ length: size }, () => new Int8Array(size).fill(-1))
+  const baseGrid = Array.from({ length: size }, () => new Int8Array(size).fill(0))
   const isFunc = Array.from({ length: size }, () => new Uint8Array(size))
 
-  const setFunc = (r, c, v) => {
+  const setFunc = (grid, r, c, v) => {
     if (r >= 0 && r < size && c >= 0 && c < size) {
       grid[r][c] = v ? 1 : 0
       isFunc[r][c] = 1
@@ -163,7 +280,7 @@ export function generateQrMatrix(text) {
         const inside = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6
         const border = dr === 0 || dr === 6 || dc === 0 || dc === 6
         const center = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4
-        setFunc(r0 + dr, c0 + dc, inside && (border || center))
+        setFunc(baseGrid, r0 + dr, c0 + dc, inside && (border || center))
       }
     }
   }
@@ -173,8 +290,8 @@ export function generateQrMatrix(text) {
   drawFinder(size - 7, 0)
 
   for (let i = 8; i < size - 8; i += 1) {
-    setFunc(6, i, i % 2 === 0)
-    setFunc(i, 6, i % 2 === 0)
+    setFunc(baseGrid, 6, i, i % 2 === 0)
+    setFunc(baseGrid, i, 6, i % 2 === 0)
   }
 
   for (const ar of alignCoords) {
@@ -183,7 +300,7 @@ export function generateQrMatrix(text) {
       for (let dr = -2; dr <= 2; dr += 1) {
         for (let dc = -2; dc <= 2; dc += 1) {
           const on = Math.max(Math.abs(dr), Math.abs(dc)) !== 1
-          setFunc(ar + dr, ac + dc, on)
+          setFunc(baseGrid, ar + dr, ac + dc, on)
         }
       }
     }
@@ -191,27 +308,29 @@ export function generateQrMatrix(text) {
 
   // Reserve format & version areas
   for (let i = 0; i < 9; i += 1) {
-    if (i !== 6) { setFunc(8, i, 0); setFunc(i, 8, 0) }
+    if (i !== 6) {
+      setFunc(baseGrid, 8, i, 0)
+      setFunc(baseGrid, i, 8, 0)
+    }
   }
   for (let i = 0; i < 8; i += 1) {
-    setFunc(8, size - 1 - i, 0)
-    setFunc(size - 1 - i, 8, 0)
+    setFunc(baseGrid, 8, size - 1 - i, 0)
+    setFunc(baseGrid, size - 1 - i, 8, 0)
   }
-  setFunc(size - 8, 8, 1) // Dark module
+  setFunc(baseGrid, size - 8, 8, 1) // Dark module
 
-  if (version >= 7 && VERSION_INFO_BITS[version]) {
-    const vbits = VERSION_INFO_BITS[version]
+  if (version >= 7) {
+    const vbits = getVersionInfoBits(version)
     for (let i = 0; i < 18; i += 1) {
       const bit = (vbits >>> i) & 1
       const r = Math.floor(i / 3)
       const c = size - 11 + (i % 3)
-      setFunc(r, c, bit)
-      setFunc(c, r, bit)
+      setFunc(baseGrid, r, c, bit)
+      setFunc(baseGrid, c, r, bit)
     }
   }
 
-  // Place data bits with mask 0 ((r + c) % 2 === 0)
-  const maskId = 0
+  // Place raw unmasked data bits once
   let bitIdx = 0
   const totalBits = interleaved.length * 8
   for (let col = size - 1; col >= 1; col -= 2) {
@@ -226,28 +345,52 @@ export function generateQrMatrix(text) {
           ? (interleaved[bitIdx >> 3] >>> (7 - (bitIdx & 7))) & 1
           : 0
         bitIdx += 1
-        const masked = ((row + c) % 2 === 0) ? (bit ^ 1) : bit
-        grid[row][c] = masked
+        baseGrid[row][c] = bit
       }
     }
   }
 
-  // Write format bits
-  const fmt = FORMAT_BITS_L[maskId]
-  for (let i = 0; i < 6; i += 1) setFunc(8, i, (fmt >>> (14 - i)) & 1)
-  setFunc(8, 7, (fmt >>> 8) & 1)
-  setFunc(8, 8, (fmt >>> 7) & 1)
-  setFunc(7, 8, (fmt >>> 6) & 1)
-  for (let i = 0; i < 6; i += 1) setFunc(5 - i, 8, (fmt >>> (5 - i)) & 1)
+  const writeFormat = (grid, maskId) => {
+    const fmt = FORMAT_BITS_L[maskId]
+    for (let i = 0; i < 6; i += 1) grid[8][i] = (fmt >>> (14 - i)) & 1
+    grid[8][7] = (fmt >>> 8) & 1
+    grid[8][8] = (fmt >>> 7) & 1
+    grid[7][8] = (fmt >>> 6) & 1
+    for (let i = 0; i < 6; i += 1) grid[5 - i][8] = (fmt >>> (5 - i)) & 1
+    for (let i = 0; i < 7; i += 1) grid[size - 1 - i][8] = (fmt >>> (14 - i)) & 1
+    for (let i = 0; i < 8; i += 1) grid[8][size - 8 + i] = (fmt >>> (7 - i)) & 1
+  }
 
-  for (let i = 0; i < 7; i += 1) setFunc(size - 1 - i, 8, (fmt >>> (14 - i)) & 1)
-  for (let i = 0; i < 8; i += 1) setFunc(8, size - 8 + i, (fmt >>> (7 - i)) & 1)
+  // Select optimal mask 0..7 with lowest ISO/IEC 18004 penalty
+  let bestGrid = null
+  let bestMask = 0
+  let bestScore = Infinity
 
-  return { size, grid }
+  for (let maskId = 0; maskId < 8; maskId += 1) {
+    const maskFn = MASK_FNS[maskId]
+    const candidate = baseGrid.map((row, r) => {
+      const copy = new Int8Array(row)
+      for (let c = 0; c < size; c += 1) {
+        if (!isFunc[r][c] && maskFn(r, c)) {
+          copy[c] ^= 1
+        }
+      }
+      return copy
+    })
+    writeFormat(candidate, maskId)
+    const score = evaluatePenalty(candidate, size)
+    if (score < bestScore) {
+      bestScore = score
+      bestMask = maskId
+      bestGrid = candidate
+    }
+  }
+
+  return { size, version, mask: bestMask, grid: bestGrid }
 }
 
 export function buildQrSvgPath(text) {
-  const { size, grid } = generateQrMatrix(text)
+  const { size, version, grid } = generateQrMatrix(text)
   const parts = []
   for (let r = 0; r < size; r += 1) {
     for (let c = 0; c < size; c += 1) {
@@ -256,5 +399,5 @@ export function buildQrSvgPath(text) {
       }
     }
   }
-  return { size, path: parts.join('') }
+  return { size, version, path: parts.join('') }
 }
