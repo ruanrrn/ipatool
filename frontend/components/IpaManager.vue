@@ -11,6 +11,14 @@
         </div>
         <div class="queue-header__right">
           <button
+            v-if="artifacts.length > 0 && webdavConfigured"
+            class="q-btn q-btn--webdav-text"
+            :disabled="uploadingAllWebdav"
+            @click="uploadAllToWebdav"
+          >
+            {{ uploadingAllWebdav ? '上传中…' : '上传 WebDAV' }}
+          </button>
+          <button
             v-if="artifacts.length > 0"
             class="q-btn q-btn--danger-text"
             @click="clearAllArtifacts"
@@ -52,8 +60,10 @@
         <IpaArtifactsSection
           v-show="activeTab === 'completed'"
           :artifacts="artifacts"
+          :webdav-uploads="webdavUploads"
           @download="download"
           @install="install"
+          @upload-webdav="uploadArtifactToWebdav"
           @remove-artifact="removeArtifact"
         />
       </div>
@@ -69,7 +79,7 @@
 </template>
 
 <script setup>
-import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { API_BASE } from '../config.js'
 
 import { Toast } from './MobileToast.vue'
@@ -78,6 +88,7 @@ import IpaActiveTasksSection from './IpaActiveTasksSection.vue'
 import IpaArtifactsSection from './IpaArtifactsSection.vue'
 import { useAppStore } from '../stores/app'
 import { apiFetch } from '../utils/api.js'
+import { reconcileWebdavUploadsSnapshot } from '../utils/webdavUploads.js'
 import { useJobPolling } from '../composables/useJobPolling.js'
 
 
@@ -262,14 +273,202 @@ const artifacts = ref([])
 const ipaLoading = ref(false)
 const deletingArtifact = ref(false)
 
+// ── Manual WebDAV upload state ──
+
+const webdavConfigured = ref(false)
+const webdavRemotePath = ref('/')
+const webdavUploads = ref({})
+const uploadingAllWebdav = ref(false)
+const watchedUploadNames = new Map()
+let webdavPollTimer = null
+let webdavStateVersion = 0
+
+const hasActiveWebdavUploads = computed(() =>
+  Object.values(webdavUploads.value).some(state => state?.status === 'uploading')
+)
+
+const stopWebdavPolling = () => {
+  if (webdavPollTimer !== null) {
+    clearInterval(webdavPollTimer)
+    webdavPollTimer = null
+  }
+}
+
+const syncWebdavUploadMap = (incoming) => {
+  if (!incoming || typeof incoming !== 'object') return
+  const { nextUploads, hasActive, events } = reconcileWebdavUploadsSnapshot(
+    incoming,
+    watchedUploadNames
+  )
+  webdavUploads.value = nextUploads
+  for (const event of events) {
+    if (event.type === 'completed') {
+      Toast.success(`「${event.appName}」已上传到 WebDAV`)
+    } else if (event.type === 'failed') {
+      Toast.error(`「${event.appName}」WebDAV 上传失败：${event.state?.error || '未知错误'}`)
+    } else if (event.type === 'interrupted') {
+      Toast.warning(`「${event.appName}」WebDAV 上传已中断，请重试`)
+    }
+  }
+  if (!hasActive) {
+    stopWebdavPolling()
+  }
+}
+
+const pollWebdavUploads = async () => {
+  const requestVersion = webdavStateVersion
+  try {
+    const { response, data } = await apiFetch(`${API_BASE}/ipa-files/webdav-uploads`, {}, { retries: 0 })
+    if (requestVersion !== webdavStateVersion) return
+    if (response.ok && data?.ok && data.data) {
+      syncWebdavUploadMap(data.data)
+    }
+  } catch {
+    // 轮询瞬时失败忽略，下一轮继续
+  }
+}
+
+const ensureWebdavPolling = () => {
+  if (webdavPollTimer !== null) return
+  if (!hasActiveWebdavUploads.value) return
+  webdavPollTimer = setInterval(pollWebdavUploads, 1500)
+}
+
+const loadWebdavConfig = async () => {
+  try {
+    const { response, data } = await apiFetch(`${API_BASE}/webdav/config`)
+    if (response.ok && data?.ok && data.data) {
+      webdavConfigured.value = Boolean(String(data.data.url || '').trim())
+      webdavRemotePath.value = data.data.remote_path || '/'
+      return webdavConfigured.value
+    }
+  } catch {
+    // 静默失败，点击上传时仍由后端校验
+  }
+  return webdavConfigured.value
+}
+
+const triggerSingleWebdavUpload = async (item) => {
+  const { response, data } = await apiFetch(
+    `${API_BASE}/ipa-files/${encodeURIComponent(item.id)}/webdav-upload`,
+    { method: 'POST' },
+    { retries: 0 }
+  )
+  if (!response.ok || !data?.ok) {
+    throw new Error(data?.error || '触发 WebDAV 上传失败')
+  }
+  const payload = data.data || {}
+  const targetId = payload.artifactId || item.id
+  webdavStateVersion += 1
+  if (payload.upload) {
+    webdavUploads.value = {
+      ...webdavUploads.value,
+      [targetId]: payload.upload
+    }
+  }
+  watchedUploadNames.set(targetId, item.appName || item.fileName || 'IPA')
+  ensureWebdavPolling()
+  return payload
+}
+
+const uploadArtifactToWebdav = async (item) => {
+  if (!item?.id) return
+  if (webdavUploads.value[item.id]?.status === 'uploading') return
+
+  if (!webdavConfigured.value) {
+    const configured = await loadWebdavConfig()
+    if (!configured) {
+      Toast.warning('请先在「设置 → WebDAV」中配置服务器地址')
+      return
+    }
+  }
+
+  try {
+    const payload = await triggerSingleWebdavUpload(item)
+    const name = item.appName || item.fileName || '该应用'
+    if (payload.alreadyUploading) {
+      Toast.info(`「${name}」正在上传到 WebDAV`)
+    } else {
+      Toast.info(`已开始上传「${name}」到 WebDAV`)
+    }
+  } catch (error) {
+    Toast.error(error?.message || '触发 WebDAV 上传失败')
+  }
+}
+
+const uploadAllToWebdav = async () => {
+  if (uploadingAllWebdav.value || artifacts.value.length === 0) return
+
+  if (!webdavConfigured.value) {
+    const configured = await loadWebdavConfig()
+    if (!configured) {
+      Toast.warning('请先在「设置 → WebDAV」中配置服务器地址')
+      return
+    }
+  }
+
+  const targets = artifacts.value.filter(
+    item => webdavUploads.value[item.id]?.status !== 'uploading'
+  )
+  if (targets.length === 0) {
+    Toast.info('当前所有安装包都在上传中')
+    return
+  }
+
+  const confirmed = await Confirm.show({
+    title: '上传到 WebDAV',
+    message: `确定将 ${targets.length} 个本地安装包上传到 WebDAV（${webdavRemotePath.value || '/'}）吗？`,
+    confirmText: '开始上传',
+    cancelText: '取消'
+  })
+  if (!confirmed) return
+
+  uploadingAllWebdav.value = true
+  let startedCount = 0
+  let failedCount = 0
+  let firstError = ''
+  try {
+    for (const item of targets) {
+      try {
+        await triggerSingleWebdavUpload(item)
+        startedCount += 1
+      } catch (error) {
+        failedCount += 1
+        if (!firstError) firstError = error?.message || '触发失败'
+      }
+    }
+    if (startedCount > 0 && failedCount === 0) {
+      Toast.info(`已开始上传 ${startedCount} 个安装包到 WebDAV`)
+    } else if (startedCount > 0) {
+      Toast.warning(`已开始上传 ${startedCount} 个，${failedCount} 个失败：${firstError}`)
+    } else if (failedCount > 0) {
+      Toast.error(firstError || '批量触发 WebDAV 上传失败')
+    }
+  } finally {
+    uploadingAllWebdav.value = false
+  }
+}
+
 const ipaStorageBytes = computed(() => artifacts.value.reduce((sum, item) => sum + Number(item.fileSize || 0), 0))
 
 const loadArtifacts = async () => {
   ipaLoading.value = true
+  const requestVersion = webdavStateVersion
   try {
     const { data } = await apiFetch(`${API_BASE}/ipa-files`)
     if (!data.ok) throw new Error(data.error || '加载失败')
-    artifacts.value = data.data || []
+    const list = data.data || []
+    artifacts.value = list
+    if (requestVersion === webdavStateVersion) {
+      const incoming = {}
+      for (const item of list) {
+        if (item?.id && item.webdavUpload) {
+          incoming[item.id] = item.webdavUpload
+        }
+      }
+      syncWebdavUploadMap(incoming)
+      ensureWebdavPolling()
+    }
   } catch (error) {
     Toast.error(error.message || '加载失败')
   } finally {
@@ -279,8 +478,16 @@ const loadArtifacts = async () => {
 
 const deleteArtifactById = async (id) => {
   const { response, data } = await apiFetch(`${API_BASE}/ipa-files/${id}`, { method: 'DELETE' })
-  if (data.ok) return { missing: false }
-  if (response.status === 404 || data.error === 'IPA 文件不存在') return { missing: true }
+  if (data.ok || response.status === 404 || data.error === 'IPA 文件不存在') {
+    watchedUploadNames.delete(id)
+    webdavStateVersion += 1
+    if (id in webdavUploads.value) {
+      const next = { ...webdavUploads.value }
+      delete next[id]
+      webdavUploads.value = next
+    }
+    return { missing: !data.ok }
+  }
   throw new Error(data.error || '删除失败')
 }
 
@@ -345,11 +552,21 @@ watch(
 
 onMounted(() => {
   loadArtifacts()
+  loadWebdavConfig()
   syncPolling(props.queue)
 })
 
 onActivated(() => {
   loadArtifacts()
+  loadWebdavConfig()
+})
+
+onDeactivated(() => {
+  stopWebdavPolling()
+})
+
+onUnmounted(() => {
+  stopWebdavPolling()
 })
 </script>
 
@@ -486,6 +703,37 @@ onActivated(() => {
  color: var(--color-text-muted);
 }
 .q-btn:active {
+  opacity: 0.7;
+}
+
+/* Text-style WebDAV upload button for header actions */
+.q-btn--webdav-text {
+  width: auto;
+  height: auto;
+  padding: 4px 10px;
+  border-radius: var(--radius-base);
+  border: 1px solid var(--color-primary-border);
+  background: transparent;
+  color: var(--color-primary);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  -webkit-tap-highlight-color: transparent;
+  white-space: nowrap;
+}
+.dark .q-btn--webdav-text {
+  color: var(--color-primary);
+  border-color: rgba(var(--rgb-brand), 0.3);
+}
+.q-btn--webdav-text:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.q-btn--webdav-text:active {
   opacity: 0.7;
 }
 

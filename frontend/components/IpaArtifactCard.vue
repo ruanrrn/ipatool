@@ -16,6 +16,25 @@
       <div class="queue-item__meta">
         <span>v{{ item.version || '未知' }}</span>
         <span>{{ formatFileSize(item.fileSize) }}</span>
+        <span
+          v-if="isUploading"
+          class="queue-item__webdav queue-item__webdav--uploading"
+        >
+          WebDAV {{ uploadProgress }}%
+        </span>
+        <span
+          v-else-if="isUploaded"
+          class="queue-item__webdav queue-item__webdav--done"
+        >
+          已上传 WebDAV
+        </span>
+        <span
+          v-else-if="isUploadFailed"
+          class="queue-item__webdav queue-item__webdav--error"
+          :title="uploadState?.error || 'WebDAV 上传失败'"
+        >
+          WebDAV 失败
+        </span>
       </div>
     </div>
 
@@ -43,6 +62,34 @@
         />
       </button>
       <button
+        class="q-btn q-btn--webdav"
+        :class="{
+          'q-btn--webdav-uploading': isUploading,
+          'q-btn--webdav-done': isUploaded,
+          'q-btn--webdav-error': isUploadFailed
+        }"
+        :disabled="isUploading"
+        :title="uploadButtonTitle"
+        :aria-label="uploadButtonTitle"
+        @click="emit('upload-webdav', item)"
+      >
+        <SvgIcon
+          v-if="isUploading"
+          class="h-[14px] w-[14px] webdav-spin"
+          :icon="spinnerIcon"
+        />
+        <SvgIcon
+          v-else-if="isUploaded"
+          class="h-[14px] w-[14px]"
+          :icon="checkIcon"
+        />
+        <SvgIcon
+          v-else
+          class="h-[14px] w-[14px]"
+          :icon="cloudUploadIcon"
+        />
+      </button>
+      <button
         class="q-btn q-btn--danger"
         title="删除"
         @click="emit('remove', item)"
@@ -57,17 +104,37 @@
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import AppArtwork from './AppArtwork.vue'
 import SvgIcon from './SvgIcon.vue'
+import checkIcon from '../assets/icons/check.svg?raw'
+import cloudUploadIcon from '../assets/icons/cloud-upload.svg?raw'
 import downloadIcon from '../assets/icons/download.svg?raw'
 import layersIcon from '../assets/icons/layers.svg?raw'
+import spinnerIcon from '../assets/icons/spinner.svg?raw'
 import trashIcon from '../assets/icons/trash.svg?raw'
 
-defineProps({
-  item: { type: Object, required: true }
+const props = defineProps({
+  item: { type: Object, required: true },
+  webdavUpload: { type: Object, default: null }
 })
 
-const emit = defineEmits(['download', 'install', 'remove'])
+const emit = defineEmits(['download', 'install', 'upload-webdav', 'remove'])
+
+const uploadState = computed(() => props.webdavUpload || props.item?.webdavUpload || null)
+const isUploading = computed(() => uploadState.value?.status === 'uploading')
+const isUploaded = computed(() => uploadState.value?.status === 'completed')
+const isUploadFailed = computed(() => uploadState.value?.status === 'failed')
+const uploadProgress = computed(() => Number(uploadState.value?.progress ?? 0))
+
+const uploadButtonTitle = computed(() => {
+  if (isUploading.value) return `WebDAV 上传中（${uploadProgress.value}%）`
+  if (isUploaded.value) return '已上传到 WebDAV（点击可重新上传）'
+  if (isUploadFailed.value) {
+    return `WebDAV 上传失败：${uploadState.value?.error || '点击重试'}`
+  }
+  return '上传到 WebDAV'
+})
 
 const formatFileSize = (bytes) => {
   if (!bytes) return '未知'
@@ -132,13 +199,29 @@ const formatFileSize = (bytes) => {
 
 .queue-item__meta {
  display: flex;
- gap: 10px;
+ flex-wrap: wrap;
+ column-gap: 10px;
+ row-gap: 2px;
  font-size: var(--font-size-micro);
  color: var(--color-text-muted);
  margin-top: 2px;
 }
 .dark .queue-item__meta {
  color: var(--color-text-muted);
+}
+
+.queue-item__webdav {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.queue-item__webdav--uploading {
+  color: var(--color-blue);
+}
+.queue-item__webdav--done {
+  color: var(--color-success);
+}
+.queue-item__webdav--error {
+  color: var(--color-danger);
 }
 
 /* Actions */
@@ -210,6 +293,54 @@ const formatFileSize = (bytes) => {
   color: var(--color-primary);
   border-color: rgba(var(--rgb-brand), 0.3);
   background: rgba(var(--rgb-brand), 0.15);
+}
+
+.q-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.q-btn--webdav {
+  color: var(--color-blue);
+  border-color: var(--color-border);
+}
+.dark .q-btn--webdav {
+  color: var(--color-blue);
+  border-color: rgba(var(--rgb-ios-blue), 0.3);
+  background: var(--color-blue-soft);
+}
+
+.q-btn--webdav-done {
+  color: var(--color-success);
+  border-color: var(--color-success-border);
+}
+.dark .q-btn--webdav-done {
+  color: var(--color-success);
+  border-color: rgba(var(--rgb-brand), 0.3);
+  background: rgba(var(--rgb-brand), 0.15);
+}
+
+.q-btn--webdav-error {
+  color: var(--color-danger);
+  border-color: var(--color-danger-border);
+}
+.dark .q-btn--webdav-error {
+  color: var(--color-danger);
+  border-color: rgba(var(--rgb-red), 0.3);
+  background: rgba(var(--rgb-red), 0.15);
+}
+
+.webdav-spin {
+  animation: webdav-rotate 1.1s linear infinite;
+}
+
+@keyframes webdav-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .q-btn--danger {

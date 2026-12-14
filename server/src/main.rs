@@ -25,14 +25,14 @@ use ipa_webtool_services::models::{
     DownloadArtifact, DownloadRecordView, DownloadUrlQuery, ExistingDownloadResponse,
     IpaArtifactView, JobIdQuery, ManifestQuery, PendingMfaSession, PurchaseCacheEntry,
     PurchaseStatusBatchRequest, PurchaseStatusQuery, StartDownloadDirectRequest, VersionQuery,
-    ADMIN_SESSION_COOKIE, PENDING_MFA_TTL_MINUTES,
+    WebDAVUploadStatus, ADMIN_SESSION_COOKIE, PENDING_MFA_TTL_MINUTES,
 };
 use ipa_webtool_services::DownloadRecord;
 use ipa_webtool_services::{
     canonical_ipa_filename, download_ipa_with_account, generate_plist, get_license_error_message,
     inspect_ipa_path, read_bundle_identifier_from_ipa, sanitize_ipa_filename, AccountStore,
     BatchItem, Database, DownloadManager, DownloadParams, InstallQuery, IpaInspection, JobEndEvent,
-    JobEvent, JobLogEvent, JobProgressEvent, JobProgressPayload, JobState, JobStore,
+    JobEvent, JobHandle, JobLogEvent, JobProgressEvent, JobProgressPayload, JobState, JobStore,
     NewSubscription,
 };
 use reqwest::Client;
@@ -345,6 +345,8 @@ static STORE_STATUS_CACHE: std::sync::LazyLock<RwLock<HashMap<String, (Instant, 
 type LocalDelistedCandidatesCache = RwLock<Option<(Instant, Vec<LocalDelistedCandidate>)>>;
 static LOCAL_DELISTED_CANDIDATES_CACHE: std::sync::LazyLock<LocalDelistedCandidatesCache> =
     std::sync::LazyLock::new(|| RwLock::new(None));
+static WEBDAV_UPLOADS: std::sync::LazyLock<std::sync::RwLock<HashMap<String, WebDAVUploadStatus>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 
 const PURCHASE_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const COMMUNITY_ARCHIVE_CACHE_TTL_SECS: u64 = 300; // 5 minutes
@@ -352,6 +354,194 @@ const STORE_STATUS_CACHE_TTL_SECS: u64 = 3600; // 1 hour
 const LOCAL_DELISTED_CANDIDATES_CACHE_TTL_SECS: u64 = 60; // 1 minute
 const STORE_STATUS_CHECK_CONCURRENCY: usize = 8;
 const PURCHASE_STATUS_CHECK_CONCURRENCY: usize = 4;
+const WEBDAV_UPLOADS_MAX_ENTRIES: usize = 200;
+
+fn canonical_artifact_id(file_path: &Path, downloads_dir: &Path) -> Option<String> {
+    if let Some(id) = artifact_id_from_path(file_path, downloads_dir) {
+        return Some(id);
+    }
+    let canonical_root = downloads_dir.canonicalize().ok()?;
+    let canonical_path = file_path.canonicalize().ok()?;
+    artifact_id_from_path(&canonical_path, &canonical_root)
+}
+
+fn calc_webdav_upload_progress(uploaded_bytes: u64, total_bytes: u64) -> u8 {
+    if total_bytes == 0 {
+        return 99;
+    }
+    ((uploaded_bytes.saturating_mul(100)) / total_bytes).min(99) as u8
+}
+
+fn evict_finished_webdav_uploads_locked(map: &mut HashMap<String, WebDAVUploadStatus>) {
+    if map.len() < WEBDAV_UPLOADS_MAX_ENTRIES {
+        return;
+    }
+    let mut finished: Vec<(String, String)> = map
+        .iter()
+        .filter(|(_, state)| state.status != "uploading")
+        .map(|(id, state)| (id.clone(), state.updated_at.clone()))
+        .collect();
+    finished.sort_by(|a, b| a.1.cmp(&b.1));
+    let remove_count = map
+        .len()
+        .saturating_sub(WEBDAV_UPLOADS_MAX_ENTRIES / 2)
+        .min(finished.len());
+    for (id, _) in finished.into_iter().take(remove_count) {
+        map.remove(&id);
+    }
+}
+
+fn snapshot_webdav_uploads() -> HashMap<String, WebDAVUploadStatus> {
+    WEBDAV_UPLOADS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn remove_webdav_upload_state(artifact_id: &str) {
+    WEBDAV_UPLOADS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(artifact_id);
+}
+
+fn begin_webdav_upload_tracking(artifact_id: &str, file_size: u64) -> (WebDAVUploadStatus, bool) {
+    let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(artifact_id) {
+        if existing.status == "uploading" {
+            return (existing.clone(), false);
+        }
+    }
+    evict_finished_webdav_uploads_locked(&mut map);
+    let initial = WebDAVUploadStatus {
+        status: "uploading".to_string(),
+        uploaded_bytes: 0,
+        total_bytes: file_size,
+        progress: 0,
+        remote_url: None,
+        error: None,
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    map.insert(artifact_id.to_string(), initial.clone());
+    (initial, true)
+}
+
+async fn execute_tracked_webdav_upload(
+    artifact_id: String,
+    file_path: PathBuf,
+    file_size: u64,
+    target: ipa_webtool_services::webdav::WebDAVTarget,
+) -> Result<String, ipa_webtool_services::webdav::WebDAVError> {
+    let progress_id = artifact_id.clone();
+    let result = ipa_webtool_services::webdav::upload_file_with_progress(
+        &target,
+        &file_path,
+        move |uploaded, total| {
+            let pct = calc_webdav_upload_progress(uploaded, total);
+            let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&progress_id) {
+                if entry.status == "uploading" && (pct != entry.progress || uploaded == total) {
+                    entry.uploaded_bytes = uploaded;
+                    entry.total_bytes = total;
+                    entry.progress = pct;
+                    entry.updated_at = Utc::now().to_rfc3339();
+                }
+            }
+        },
+    )
+    .await;
+
+    let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(&artifact_id) {
+        match &result {
+            Ok(remote_url) => {
+                entry.status = "completed".to_string();
+                entry.uploaded_bytes = file_size;
+                entry.total_bytes = file_size;
+                entry.progress = 100;
+                entry.remote_url = Some(remote_url.clone());
+                entry.error = None;
+                entry.updated_at = Utc::now().to_rfc3339();
+            }
+            Err(e) => {
+                entry.status = "failed".to_string();
+                entry.error = Some(e.0.clone());
+                entry.updated_at = Utc::now().to_rfc3339();
+            }
+        }
+    }
+
+    result
+}
+
+fn start_background_webdav_upload(
+    artifact_id: String,
+    file_path: PathBuf,
+    file_size: u64,
+    target: ipa_webtool_services::webdav::WebDAVTarget,
+) -> (WebDAVUploadStatus, bool) {
+    let (status, started) = begin_webdav_upload_tracking(&artifact_id, file_size);
+    if !started {
+        return (status, false);
+    }
+
+    tokio::spawn(async move {
+        if let Err(e) =
+            execute_tracked_webdav_upload(artifact_id, file_path, file_size, target).await
+        {
+            log::warn!("[webdav] manual upload failed: {}", e);
+        }
+    });
+
+    (status, true)
+}
+
+async fn run_auto_webdav_upload(
+    job: &JobHandle,
+    file_path: &Path,
+    downloads_dir: &Path,
+    target: ipa_webtool_services::webdav::WebDAVTarget,
+) {
+    if let Some(artifact_id) = canonical_artifact_id(file_path, downloads_dir) {
+        let file_size = tokio::fs::metadata(file_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let (_, started) = begin_webdav_upload_tracking(&artifact_id, file_size);
+        if !started {
+            job.append_log("[webdav] 该文件已在上传中，跳过重复上传".to_string())
+                .await;
+            return;
+        }
+        job.append_log("[webdav] 开始上传到 WebDAV…".to_string())
+            .await;
+        match execute_tracked_webdav_upload(artifact_id, file_path.to_path_buf(), file_size, target)
+            .await
+        {
+            Ok(remote_url) => {
+                job.append_log(format!("[webdav] 上传完成: {}", remote_url))
+                    .await;
+            }
+            Err(e) => {
+                job.append_log(format!("[webdav] 上传失败: {}", e)).await;
+                log::warn!("[webdav] upload failed: {}", e);
+            }
+        }
+    } else {
+        job.append_log("[webdav] 开始上传到 WebDAV…".to_string())
+            .await;
+        match ipa_webtool_services::webdav::upload_file(&target, file_path).await {
+            Ok(remote_url) => {
+                job.append_log(format!("[webdav] 上传完成: {}", remote_url))
+                    .await;
+            }
+            Err(e) => {
+                job.append_log(format!("[webdav] 上传失败: {}", e)).await;
+                log::warn!("[webdav] upload failed: {}", e);
+            }
+        }
+    }
+}
 
 fn canonical_purchase_email(email: &str) -> String {
     email.trim().to_lowercase()
@@ -2918,6 +3108,262 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[actix_web::test]
+    async fn manual_webdav_upload_validates_auth_config_artifact_and_uploads_file() {
+        use actix_web::cookie::Cookie;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ipatool-manual-webdav-{}", nonce));
+        let downloads_dir = root.join("downloads");
+        let job_dir = downloads_dir.join("jobs").join("Demo-123-1.0");
+        fs::create_dir_all(&job_dir).unwrap();
+        let ipa_content = vec![0x5Au8; 64 * 1024];
+        let ipa_path = job_dir.join("Demo-1.0@com.example.demo.ipa");
+        fs::write(&ipa_path, &ipa_content).unwrap();
+        let artifact_id = canonical_artifact_id(&ipa_path, &downloads_dir).unwrap();
+
+        let db_path = root.join("test.db");
+        let db = Arc::new(Mutex::new(
+            Database::new(db_path.to_string_lossy().as_ref()).unwrap(),
+        ));
+        let session_token = format!("webdav-test-session-{}", nonce);
+        db.lock()
+            .unwrap()
+            .create_session(&session_token, "admin", &session_expires_at())
+            .unwrap();
+
+        let state = web::Data::new(AppState {
+            download_manager: Arc::new(DownloadManager::new(db.clone(), downloads_dir.clone())),
+            db: db.clone(),
+            downloads_dir: downloads_dir.clone(),
+            job_store: JobStore::new(),
+            login_rate_limiter: Arc::new(Mutex::new(LoginRateLimiter::new())),
+        });
+
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .route("/api/ipa-files", web::get().to(get_ipa_files))
+                .route(
+                    "/api/ipa-files/webdav-uploads",
+                    web::get().to(get_webdav_upload_statuses),
+                )
+                .route(
+                    "/api/ipa-files/{id}/webdav-upload",
+                    web::post().to(upload_ipa_file_to_webdav),
+                )
+                .route("/api/ipa-files/{id}", web::delete().to(delete_ipa_file)),
+        )
+        .await;
+
+        // 1. Unauthenticated request must fail with 401.
+        let unauth = actix_web::test::TestRequest::post()
+            .uri(&format!("/api/ipa-files/{artifact_id}/webdav-upload"))
+            .to_request();
+        let resp = actix_web::test::call_service(&app, unauth).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::UNAUTHORIZED);
+
+        // 2. Missing WebDAV config returns 400.
+        let no_cfg = actix_web::test::TestRequest::post()
+            .uri(&format!("/api/ipa-files/{artifact_id}/webdav-upload"))
+            .cookie(Cookie::new(ADMIN_SESSION_COOKIE, session_token.clone()))
+            .to_request();
+        let resp = actix_web::test::call_service(&app, no_cfg).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
+
+        // 3. Missing artifact returns 404.
+        let missing = actix_web::test::TestRequest::post()
+            .uri("/api/ipa-files/nonexistent-id/webdav-upload")
+            .cookie(Cookie::new(ADMIN_SESSION_COOKIE, session_token.clone()))
+            .to_request();
+        let resp = actix_web::test::call_service(&app, missing).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
+
+        // 4. Configure WebDAV with auto-upload disabled (enabled=false) and Chinese remote_path:
+        //    manual upload must still succeed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut request_lines = Vec::new();
+            let mut put_body = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 16 * 1024];
+                let header_end = loop {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let first_line = head.lines().next().unwrap_or("").to_string();
+                request_lines.push(first_line.clone());
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + length {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    buf.extend_from_slice(&chunk[..read]);
+                }
+                if first_line.starts_with("MKCOL ") {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    put_body = buf[header_end..header_end + length].to_vec();
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            (request_lines, put_body)
+        });
+
+        db.lock()
+            .unwrap()
+            .upsert_webdav_config(
+                false,
+                &format!("http://{address}/dav"),
+                "tester",
+                "secret",
+                "/IOS/商店app备份",
+            )
+            .unwrap();
+
+        let trigger = actix_web::test::TestRequest::post()
+            .uri(&format!("/api/ipa-files/{artifact_id}/webdav-upload"))
+            .cookie(Cookie::new(ADMIN_SESSION_COOKIE, session_token.clone()))
+            .to_request();
+        let resp = actix_web::test::call_service(&app, trigger).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::ACCEPTED);
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["data"]["artifactId"], artifact_id);
+        assert_eq!(body["data"]["alreadyUploading"], false);
+        assert_eq!(body["data"]["upload"]["status"], "uploading");
+
+        let (request_lines, put_body) = server.await.unwrap();
+        assert!(
+            request_lines[0].contains("/dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD"),
+            "{request_lines:?}"
+        );
+        assert!(
+            request_lines[1].starts_with(
+                "PUT /dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/Demo-1.0@com.example.demo.ipa "
+            ),
+            "{request_lines:?}"
+        );
+        assert_eq!(put_body, ipa_content);
+
+        let mut final_status = String::new();
+        for _ in 0..40 {
+            let poll = actix_web::test::TestRequest::get()
+                .uri("/api/ipa-files/webdav-uploads")
+                .cookie(Cookie::new(ADMIN_SESSION_COOKIE, session_token.clone()))
+                .to_request();
+            let polled: serde_json::Value =
+                actix_web::test::call_and_read_body_json(&app, poll).await;
+            final_status = polled["data"][&artifact_id]["status"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if final_status == "completed" {
+                assert_eq!(polled["data"][&artifact_id]["progress"], 100);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(final_status, "completed");
+
+        let list_req = actix_web::test::TestRequest::get()
+            .uri("/api/ipa-files")
+            .to_request();
+        let listed: serde_json::Value =
+            actix_web::test::call_and_read_body_json(&app, list_req).await;
+        assert_eq!(listed["data"][0]["webdavUpload"]["status"], "completed");
+
+        let del_req = actix_web::test::TestRequest::delete()
+            .uri(&format!("/api/ipa-files/{artifact_id}"))
+            .to_request();
+        let del_resp = actix_web::test::call_service(&app, del_req).await;
+        assert_eq!(del_resp.status(), actix_web::http::StatusCode::OK);
+        assert!(!snapshot_webdav_uploads().contains_key(&artifact_id));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn auto_webdav_upload_skips_when_artifact_is_already_uploading() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ipatool-auto-webdav-dedup-{}", nonce));
+        let downloads_dir = root.join("downloads");
+        let job_dir = downloads_dir.join("jobs").join("Dedup-123-1.0");
+        fs::create_dir_all(&job_dir).unwrap();
+        let ipa_path = job_dir.join("Dedup-1.0@com.example.dedup.ipa");
+        fs::write(&ipa_path, b"ipa-bytes").unwrap();
+        let artifact_id = canonical_artifact_id(&ipa_path, &downloads_dir).unwrap();
+
+        let (_, started) = begin_webdav_upload_tracking(&artifact_id, 9);
+        assert!(started);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let job_store = JobStore::new();
+        let job = job_store.create_job(format!("dedup-job-{nonce}")).await;
+        let target = ipa_webtool_services::webdav::WebDAVTarget {
+            url: format!("http://{address}/dav"),
+            username: String::new(),
+            password: String::new(),
+            remote_path: "/".to_string(),
+        };
+
+        run_auto_webdav_upload(&job, &ipa_path, &downloads_dir, target).await;
+
+        // No duplicate connection must have been attempted against the WebDAV listener.
+        let accept = tokio::time::timeout(Duration::from_millis(80), listener.accept()).await;
+        assert!(
+            accept.is_err(),
+            "auto upload must not start a duplicate PUT"
+        );
+        let state = job.snapshot().await;
+        assert!(
+            state.logs.iter().any(|line| line.contains("跳过重复上传")),
+            "{:?}",
+            state.logs
+        );
+        assert_eq!(
+            snapshot_webdav_uploads()
+                .get(&artifact_id)
+                .map(|s| s.status.as_str()),
+            Some("uploading")
+        );
+
+        remove_webdav_upload_state(&artifact_id);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 async fn remove_empty_legacy_job_dir(job_root: &Path, job_id: &str) {
@@ -3108,6 +3554,7 @@ async fn start_download_direct(
     let job_for_task = job.clone();
     let job_id_for_task = job_id.clone();
     let db = data.db.clone();
+    let downloads_dir_for_task = data.downloads_dir.clone();
     let task_dir_for_job = task_dir.clone();
 
     tokio::spawn(async move {
@@ -3297,27 +3744,13 @@ async fn start_download_direct(
                             .and_then(|c| ipa_webtool_services::webdav::target_from_config(&c))
                     };
                     if let Some(target) = webdav_target {
-                        job_for_task
-                            .append_log("[webdav] 开始上传到 WebDAV…".to_string())
-                            .await;
-                        match ipa_webtool_services::webdav::upload_file(
-                            &target,
+                        run_auto_webdav_upload(
+                            &job_for_task,
                             Path::new(&file_path),
+                            &downloads_dir_for_task,
+                            target,
                         )
-                        .await
-                        {
-                            Ok(remote_url) => {
-                                job_for_task
-                                    .append_log(format!("[webdav] 上传完成: {}", remote_url))
-                                    .await;
-                            }
-                            Err(e) => {
-                                job_for_task
-                                    .append_log(format!("[webdav] 上传失败: {}", e))
-                                    .await;
-                                log::warn!("[webdav] upload failed: {}", e);
-                            }
-                        }
+                        .await;
                     }
                 } else {
                     let message = "下载完成，但未找到产物文件".to_string();
@@ -5937,6 +6370,7 @@ fn list_ipa_artifacts(
     }
 
     let artifacts = scan_download_artifacts(downloads_dir);
+    let webdav_uploads = snapshot_webdav_uploads();
     let mut backfill: Vec<(i64, IpaInspection)> = Vec::new();
 
     let items = artifacts
@@ -6006,6 +6440,8 @@ fn list_ipa_artifacts(
                 .then(|| ipa_webtool_services::extract_itunes_metadata_from_ipa(&artifact.path))
                 .flatten();
 
+            let webdav_upload = webdav_uploads.get(&artifact.id).cloned();
+
             IpaArtifactView {
                 id: artifact.id,
                 file_name: artifact.file_name,
@@ -6046,6 +6482,7 @@ fn list_ipa_artifacts(
                 ota_installable: decision.ota_installable,
                 install_method: decision.install_method,
                 inspection,
+                webdav_upload,
             }
         })
         .collect::<Vec<_>>();
@@ -6112,11 +6549,17 @@ async fn delete_ipa_file(path: web::Path<String>, data: web::Data<AppState>) -> 
         }
     };
 
+    let canonical_id = canonical_artifact_id(&file_path, &data.downloads_dir);
     if let Err(error) = tokio::fs::remove_file(&file_path).await {
         return HttpResponse::InternalServerError().json(ApiResponse::<String>::error(format!(
             "删除文件失败: {}",
             error
         )));
+    }
+
+    remove_webdav_upload_state(&artifact_id);
+    if let Some(canonical_id) = canonical_id {
+        remove_webdav_upload_state(&canonical_id);
     }
 
     cleanup_empty_jobs_parent(&file_path, &data.downloads_dir).await;
@@ -6129,6 +6572,72 @@ async fn delete_ipa_file(path: web::Path<String>, data: web::Data<AppState>) -> 
         .delete_download_record_by_file_path(&file_path_string);
 
     HttpResponse::Ok().json(ApiResponse::success("IPA 已删除".to_string()))
+}
+
+/// 手动触发单个本地已下载 IPA 上传到 WebDAV（后台流式传输，避免大文件 HTTP 超时）。
+/// 只要配置了 WebDAV 服务器地址即可手动触发，不要求开启“下载后自动上传”开关。
+async fn upload_ipa_file_to_webdav(
+    _admin: AuthenticatedAdmin,
+    path: web::Path<String>,
+    data: web::Data<AppState>,
+) -> impl Responder {
+    let artifact_id = path.into_inner();
+    let file_path = match resolve_artifact_path(&data.downloads_dir, &artifact_id) {
+        Some(path) => path,
+        None => {
+            return HttpResponse::NotFound()
+                .json(ApiResponse::<String>::error("IPA 文件不存在".to_string()))
+        }
+    };
+
+    let file_size = match tokio::fs::metadata(&file_path).await {
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => {
+            return HttpResponse::NotFound()
+                .json(ApiResponse::<String>::error("IPA 文件不存在".to_string()))
+        }
+    };
+
+    let target = {
+        let db_guard = data.db.lock().unwrap_or_else(|e| e.into_inner());
+        match db_guard.get_webdav_config() {
+            Ok(Some(config)) => ipa_webtool_services::webdav::target_from_config(&config),
+            Ok(None) => None,
+            Err(e) => {
+                return HttpResponse::InternalServerError().json(ApiResponse::<String>::error(
+                    format!("读取 WebDAV 配置失败: {}", e),
+                ));
+            }
+        }
+    };
+
+    let Some(target) = target else {
+        return HttpResponse::BadRequest().json(ApiResponse::<String>::error(
+            "尚未配置 WebDAV 服务器地址，请先在「设置 → WebDAV」中配置".to_string(),
+        ));
+    };
+
+    let canonical_id =
+        canonical_artifact_id(&file_path, &data.downloads_dir).unwrap_or(artifact_id);
+    let (status, started) =
+        start_background_webdav_upload(canonical_id.clone(), file_path, file_size, target);
+
+    let payload = serde_json::json!({
+        "artifactId": canonical_id,
+        "alreadyUploading": !started,
+        "upload": status,
+    });
+
+    if started {
+        HttpResponse::Accepted().json(ApiResponse::success(payload))
+    } else {
+        HttpResponse::Ok().json(ApiResponse::success(payload))
+    }
+}
+
+/// 查询当前所有本地 IPA 的 WebDAV 上传状态（供前端轮询进度，不重扫磁盘）。
+async fn get_webdav_upload_statuses(_admin: AuthenticatedAdmin) -> impl Responder {
+    HttpResponse::Ok().json(ApiResponse::success(snapshot_webdav_uploads()))
 }
 
 // 删除下载记录
@@ -8341,7 +8850,15 @@ async fn main() -> std::io::Result<()> {
                                 web::delete().to(cleanup_download_record_file),
                             )
                             .route("/ipa-files", web::get().to(get_ipa_files))
+                            .route(
+                                "/ipa-files/webdav-uploads",
+                                web::get().to(get_webdav_upload_statuses),
+                            )
                             .route("/ipa-files/{id}/download", web::get().to(download_ipa_file))
+                            .route(
+                                "/ipa-files/{id}/webdav-upload",
+                                web::post().to(upload_ipa_file_to_webdav),
+                            )
                              .route("/ipa-files/{id}", web::delete().to(delete_ipa_file))
                              .route("/cleanup-downloads", web::post().to(cleanup_downloads))
                              .route("/subscriptions", web::get().to(get_subscriptions))
