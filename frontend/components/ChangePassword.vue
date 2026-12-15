@@ -21,11 +21,14 @@
 
     <!-- Body -->
     <div class="cp-body">
-      <!-- Green hint box -->
+      <!-- Hint box -->
       <div class="cp-hint">
-        <div class="cp-hint__icon">
-          🔒
-        </div>
+        <span class="cp-hint__icon">
+          <SvgIcon
+            class="h-4 w-4"
+            :icon="lockIcon"
+          />
+        </span>
         <div class="cp-hint__text">
           {{ forceChange ? '首次登录必须修改初始密码，完成后将直接进入系统。' : '修改登录账号和密码，完成后会保持当前登录态。' }}
         </div>
@@ -33,7 +36,7 @@
 
       <!-- Form -->
       <form
-        class="cp-form"
+        class="aplus-group cp-form"
         @submit.prevent="handleSubmit"
       >
         <MobileInput
@@ -109,6 +112,7 @@
 <script setup>
 import SvgIcon from './SvgIcon.vue'
 import arrowLeftIcon from '../assets/icons/arrow-left.svg?raw'
+import lockIcon from '../assets/icons/lock.svg?raw'
 import { reactive, ref, computed } from 'vue'
 import MobileInput from './MobileInput.vue'
 import { Toast } from './MobileToast.vue'
@@ -247,11 +251,9 @@ async function handleSubmit() {
 .change-password-page {
   display: flex;
   flex-direction: column;
-  min-height: auto;
-  background: var(--color-bg-page);
-}
-.dark .change-password-page {
-  background: var(--color-bg);
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-canvas);
 }
 
 /* Nav bar */
@@ -261,68 +263,71 @@ async function handleSubmit() {
   z-index: 10;
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: calc(56px + env(safe-area-inset-top, 0px));
-  margin: 0 calc(var(--space-5) * -1) 20px;
-  padding: env(safe-area-inset-top, 0px) var(--space-5) 0;
-  background: var(--color-bg-white);
-  border-bottom: 1px solid var(--color-border-light);
+  justify-content: space-between;
+  min-height: calc(50px + env(safe-area-inset-top, 0px));
+  margin: 0;
+  padding: env(safe-area-inset-top, 0px) 16px 0;
+  background: var(--material-bar);
+  -webkit-backdrop-filter: var(--blur-bar);
+  backdrop-filter: var(--blur-bar);
+  border-bottom: 0.5px solid var(--separator-hairline);
   flex-shrink: 0;
-}
-.dark .cp-nav {
-  background: var(--color-surface);
-  border-bottom-color: var(--color-border);
 }
 .cp-nav__back {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  min-width: 64px;
+  height: 44px;
   border: none;
   background: transparent;
   padding: 0;
   font-size: 15px;
   font-weight: 500;
-  color: var(--color-primary);
+  color: var(--accent-ink);
   cursor: pointer;
 }
 .cp-nav__back-icon {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
 }
 .cp-nav__title {
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 600;
-  color: var(--color-text);
-}
-.dark .cp-nav__title {
-  color: var(--color-text);
+  color: var(--label-1);
 }
 .cp-nav__spacer {
-  flex: 1;
+  min-width: 64px;
 }
 
 /* Body */
 .cp-body {
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  padding: 24px 20px 32px;
+  padding: 20px 16px 36px;
+  max-width: 640px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 /* Hint box */
 .cp-hint {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
-  padding: 14px 16px;
-  background: var(--color-primary-soft);
-  border: 1px solid var(--color-primary-border);
-  border-radius: 12px;
-  margin-bottom: 24px;
+  padding: 12px 14px;
+  background: var(--accent-tint);
+  border-radius: var(--r-md);
+  margin-bottom: 16px;
 }
 .cp-hint__icon {
-  font-size: 16px;
-  line-height: 1.4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-ink);
   flex-shrink: 0;
 }
 .cp-hint__text {
@@ -343,6 +348,7 @@ async function handleSubmit() {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+  padding: 18px 16px;
 }
 
 .cp-field {

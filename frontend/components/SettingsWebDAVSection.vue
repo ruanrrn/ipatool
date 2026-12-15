@@ -1,17 +1,17 @@
 <template>
-  <p class="section-label text-txt-secondary dark:text-txt-dark-secondary">
-    WebDAV 自动上传
+  <p class="aplus-section-title">
+    WebDAV 自动与手动备份
   </p>
-  <div class="settings-card settings-card--webdav">
-    <div class="settings-row settings-row--stacked">
+  <div class="webdav-card">
+    <div class="webdav-stack">
       <!-- Header + Enable Toggle -->
       <div class="webdav__header">
-        <div class="sr-left">
-          <div class="sr-icon sr-icon--webdav">
+        <div class="webdav__title-left">
+          <div class="webdav__badge-icon">
             WD
           </div>
-          <div class="sr-label">
-            WebDAV
+          <div class="webdav__title-text">
+            自动上传到 WebDAV
           </div>
         </div>
         <button
@@ -155,7 +155,7 @@
                 }"
                 @click="entry.is_dir ? navigate(entry.name || entry.path) : null"
               >
-                <span class="webdav__browser-icon">{{ entry.is_dir ? '📁' : '📄' }}</span>
+                <span class="webdav__browser-icon">{{ entry.is_dir ? '▸' : '·' }}</span>
                 <span class="webdav__browser-name">{{ entry.name }}</span>
                 <span
                   v-if="entry.is_dir"
@@ -383,29 +383,53 @@ function selectCurrent() {
 </script>
 
 <style scoped>
-.settings-card--webdav {
-  margin-bottom: 0;
+.webdav-card {
+  background: var(--bg-surface);
+  border-radius: var(--r-lg);
+  padding: 16px;
+}
+
+.webdav-stack {
+  display: flex;
+  flex-direction: column;
 }
 
 .webdav__header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 6px;
-}
-.webdav__desc {
-  font-size: 12px;
-  color: var(--color-text-secondary);
-  line-height: 1.5;
-  margin-bottom: 14px;
-}
-.dark .webdav__desc {
-  color: var(--color-text-muted);
+  margin-bottom: 8px;
 }
 
-.sr-icon--webdav {
-  background: rgba(var(--rgb-brand), 0.12);
-  color: var(--color-primary);
+.webdav__title-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.webdav__badge-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--success-tint);
+  color: var(--success-ink);
+  font-size: 11px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+
+.webdav__title-text {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--label-1);
+}
+
+.webdav__desc {
+  font-size: 12.5px;
+  color: var(--label-2);
+  line-height: 1.5;
+  margin-bottom: 14px;
 }
 
 /* Toggle switch */

@@ -3,7 +3,6 @@
 @tailwind utilities;
 
 @layer utilities {
-  /* Token-backed overrides for the most common Tailwind utilities used in ipaTool */
   .text-xs { font-size: var(--font-size-xs) !important; }
   .text-sm { font-size: var(--font-size-sm) !important; }
   .text-base { font-size: var(--font-size-md) !important; }
@@ -15,61 +14,14 @@
   .rounded-xl { border-radius: var(--radius-card) !important; }
   .rounded-2xl { border-radius: var(--radius-artwork-lg) !important; }
 
-  .w-4 { width: var(--size-4) !important; }
-  .h-4 { height: var(--size-4) !important; }
-  .w-5 { width: var(--size-5) !important; }
-  .h-5 { height: var(--size-5) !important; }
-  .w-6 { width: var(--size-6) !important; }
-  .h-6 { height: var(--size-6) !important; }
-  .w-8 { width: var(--size-8) !important; }
-  .h-8 { height: var(--size-8) !important; }
-  .w-10 { width: var(--size-10) !important; }
-  .h-10 { height: var(--size-10) !important; }
-  .w-12 { width: var(--size-12) !important; }
-  .h-12 { height: var(--size-12) !important; }
-  .w-16 { width: var(--size-16) !important; }
-  .h-16 { height: var(--size-16) !important; }
-  .h-11 { height: var(--size-11) !important; }
-
-  .p-3 { padding: var(--space-3) !important; }
-  .p-4 { padding: var(--space-4) !important; }
-  .px-2 { padding-left: var(--space-2) !important; padding-right: var(--space-2) !important; }
-  .px-4 { padding-left: var(--space-4) !important; padding-right: var(--space-4) !important; }
-  .px-6 { padding-left: var(--space-5) !important; padding-right: var(--space-5) !important; }
-  .py-12 { padding-top: calc(var(--space-6) * 1.5) !important; padding-bottom: calc(var(--space-6) * 1.5) !important; }
-  .py-14 { padding-top: 56px !important; padding-bottom: 56px !important; }
-  .pb-6 { padding-bottom: var(--space-5) !important; }
-  .pt-3 { padding-top: var(--space-3) !important; }
-
-  .mt-1 { margin-top: var(--space-1) !important; }
-  .mt-2 { margin-top: var(--space-2) !important; }
-  .mt-3 { margin-top: var(--space-3) !important; }
-  .mt-4 { margin-top: var(--space-4) !important; }
-  .mt-6 { margin-top: var(--space-5) !important; }
-  .mb-1 { margin-bottom: var(--space-1) !important; }
-  .mb-2 { margin-bottom: var(--space-2) !important; }
-  .mb-3 { margin-bottom: var(--space-3) !important; }
-  .mb-4 { margin-bottom: var(--space-4) !important; }
-  .mb-5 { margin-bottom: 20px !important; }
-  .mb-6 { margin-bottom: var(--space-5) !important; }
-  .ml-2 { margin-left: var(--space-2) !important; }
-
-  .gap-2 { gap: var(--space-2) !important; }
-  .gap-3 { gap: var(--space-3) !important; }
-  .gap-4 { gap: var(--space-4) !important; }
-  .space-y-2 > :not([hidden]) ~ :not([hidden]) { margin-top: var(--space-2) !important; }
-  .space-y-3 > :not([hidden]) ~ :not([hidden]) { margin-top: var(--space-3) !important; }
-  .space-y-4 > :not([hidden]) ~ :not([hidden]) { margin-top: var(--space-4) !important; }
-  .space-x-2 > :not([hidden]) ~ :not([hidden]) { margin-left: var(--space-2) !important; }
-  .space-x-3 > :not([hidden]) ~ :not([hidden]) { margin-left: var(--space-3) !important; }
-  .space-x-4 > :not([hidden]) ~ :not([hidden]) { margin-left: var(--space-4) !important; }
+  .tnum { font-variant-numeric: tabular-nums; }
+  .font-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 }
 
 @layer base {
   *, *::before, *::after {
     box-sizing: border-box;
-    border-color: var(--separator);
-    box-shadow: none !important;
+    border-color: var(--separator-hairline);
     touch-action: manipulation;
   }
 
@@ -82,9 +34,9 @@
   html,
   body {
     margin: 0;
-    background: var(--bg-primary);
-    color: var(--text-primary);
-    font-family: var(--font-body);
+    background: var(--bg-canvas);
+    color: var(--label-1);
+    font-family: var(--font-sans);
     font-size: var(--font-size-md);
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
@@ -100,12 +52,7 @@
     font-size: var(--font-size-xl);
     line-height: 1.3;
     font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  small,
-  .text-small {
-    font-size: var(--font-size-sm);
+    color: var(--label-1);
   }
 
   button,
@@ -119,6 +66,14 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  input[type="search"]::-webkit-search-decoration,
+  input[type="search"]::-webkit-search-cancel-button,
+  input[type="search"]::-webkit-search-results-button,
+  input[type="search"]::-webkit-search-results-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
   button,
   [role="button"],
   .mobile-tab,
@@ -127,70 +82,90 @@
     -webkit-user-select: none;
   }
 
-  /* Form controls must be at least 16px to prevent iOS Safari focus auto-zoom */
-  input[type="text"],
-  input[type="password"],
-  input[type="email"],
-  input[type="tel"],
-  input[type="number"],
-  input[type="search"],
-  input[type="url"],
-  textarea,
-  select,
-  .mobile-input__field {
-    font-size: 16px !important;
-  }
-
-  button,
-  a,
-  input,
-  textarea,
-  select,
-  .queue-row,
-  .artifact-row,
-  .task-card,
-  .account-item,
-  .search-result-item,
-  .selected-app-card,
-  .status-panel,
-  .inline-panel,
-  .toggle-row,
-  .glass-base,
-  .glass-card,
-  .glass-surface,
-  .glass-elevated,
-  .glass-modal,
-  .glass-pill,
-  .glass-button,
-  .hero-icon,
-  .header-icon,
-  .account-avatar {
-    transition: var(--transition-default);
+  /* Keep standard mobile inputs >= 16px to prevent iOS Safari focus zoom,
+     while letting inline frameless notes (.opus-note) keep their exact HIG type scale */
+  @media (max-width: 1023px) {
+    input[type="text"]:not(.opus-note),
+    input[type="password"],
+    input[type="email"],
+    input[type="tel"],
+    input[type="number"],
+    input[type="search"]:not(.opus-note),
+    input[type="url"],
+    textarea,
+    select,
+    .mobile-input__field {
+      font-size: 16px !important;
+    }
   }
 
   ::selection {
     background: var(--selection-bg);
-    color: var(--text-inverse);
+    color: var(--label-1);
   }
 
   ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
   }
 
   ::-webkit-scrollbar-thumb {
     background: var(--surface-scrollbar);
-    border-radius: var(--radius-full);
+    border-radius: var(--r-pill);
   }
 }
 
 @layer components {
+  /* A+ Inset Grouped Card */
+  .aplus-group {
+    background: var(--bg-surface);
+    border-radius: var(--r-lg);
+    overflow: hidden;
+  }
+
+  .aplus-section-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--label-2);
+    letter-spacing: 0.01em;
+    margin: 0 4px 7px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* A+ iOS Segmented Control */
+  .aplus-seg {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    background: var(--fill-3);
+    padding: 2.5px;
+    border-radius: 9px;
+    gap: 2px;
+  }
+
+  .aplus-seg__btn {
+    border: none;
+    background: transparent;
+    color: var(--label-1);
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 7px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+  }
+
+  .aplus-seg__btn.is-active {
+    background: var(--bg-surface);
+    font-weight: 600;
+    box-shadow: var(--shadow-segment-active);
+  }
+
+  /* Legacy component wrappers cleanly mapped to A+ */
   .card,
-  .glass-base,
-  .glass-card,
-  .glass-surface,
-  .glass-elevated,
-  .glass-modal,
   .task-card,
   .queue-row,
   .artifact-row,
@@ -198,11 +173,11 @@
   .accounts-section,
   .form-section,
   .selected-app-card,
-  .section-shell {
-    background: var(--card-bg);
-    border: var(--border-width-thin) solid var(--separator);
-    border-radius: var(--radius-card);
-    box-shadow: var(--shadow-none);
+  .section-shell,
+  .inline-panel,
+  .status-panel {
+    background: var(--bg-surface);
+    border-radius: var(--r-lg);
   }
 
   .card,
@@ -210,161 +185,34 @@
   .account-header,
   .accounts-section,
   .form-section,
-  .section-shell {
-    padding: var(--space-4);
-  }
-
-  .inline-panel,
-  .status-panel,
-  .toggle-row,
-  .search-result-item,
-  .selected-app-card {
-    background: var(--card-bg);
-    border: var(--border-width-thin) solid var(--separator);
-    border-radius: var(--radius-card);
-  }
-
+  .section-shell,
   .inline-panel {
     padding: var(--space-4);
-  }
-
-  .status-panel.warning,
-  .status-panel.success,
-  .status-panel.info {
-    background: var(--card-bg);
-    border-color: var(--separator);
-  }
-
-  .hero-icon,
-  .header-icon,
-  .account-avatar {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-control);
-    background: var(--accent-blue);
-    color: var(--text-inverse);
-  }
-
-  .hero-icon {
-    width: var(--hero-icon-size);
-    height: var(--hero-icon-size);
-  }
-
-  .gradient-text {
-    color: var(--text-primary);
-    background: none;
-  }
-
-  .glass-pill,
-  .glass-button {
-    background: transparent;
-    border: var(--border-width-thin) solid var(--separator);
-    border-radius: var(--radius-control);
-    box-shadow: none;
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-
-  .selected-app-badge,
-  .region-badge,
-  .region-badge-mini,
-  .section-count {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-height: 24px;
-    padding: 0 var(--space-2);
-    border-radius: var(--radius-control);
-    border: var(--border-width-thin) solid var(--separator);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--font-size-sm);
-    font-weight: 500;
-  }
-
-  .section-count,
-  .hero-icon.section-accent,
-  .selected-app-badge.is-accent {
-    border-color: var(--accent-blue-border-soft);
-    color: var(--accent-blue);
   }
 
   .download-disabled-hint,
   .auto-login-status,
   pre {
-    background: var(--surface-muted);
-    border: var(--border-width-thin) solid var(--separator);
-    border-radius: var(--radius-card);
-    color: var(--text-secondary);
+    background: var(--bg-surface-2);
+    border-radius: var(--r-md);
+    color: var(--label-2);
   }
 
   .download-disabled-hint {
-    padding: 8px 12px;
-  }
-
-  .text-primary {
-    color: var(--text-primary) !important;
-  }
-
-  .text-secondary {
-    color: var(--text-secondary) !important;
-  }
-
-  .text-tertiary {
-    color: var(--text-tertiary) !important;
-  }
-
-  .text-accent-blue {
-    color: var(--accent-blue) !important;
-  }
-
-  .text-danger {
-    color: var(--accent-red) !important;
-  }
-
-  .log-success,
-  .log-error,
-  .log-info,
-  .row-error,
-  .mfa-hint,
-  .download-disabled-hint {
-    color: var(--text-secondary) !important;
+    padding: 10px 12px;
+    font-size: 13px;
   }
 }
 
-@media (max-width: 767px) {
-  .card,
-  .task-card,
-  .account-header,
-  .accounts-section,
-  .form-section,
-  .empty-state,
-  .section-shell {
-    padding: var(--space-4);
-  }
-
-  input,
-  textarea,
-  select {
-    font-size: 16px !important;
-  }
-}
-
-
-/* ==================== 暗黑模式 — 原生表单元素兜底 ==================== */
-.dark input[type="text"],
+.dark input[type="text"]:not(.opus-note),
 .dark input[type="password"],
 .dark input[type="email"],
 .dark input[type="tel"],
 .dark input[type="number"],
 .dark input[type="url"],
-.dark input[type="search"],
+.dark input[type="search"]:not(.opus-note),
 .dark textarea,
 .dark select {
-  background-color: var(--color-surface-muted);
-  border-color: var(--color-border);
-  color: var(--color-text);
   color-scheme: dark;
 }
 

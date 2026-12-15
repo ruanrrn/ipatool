@@ -1,199 +1,361 @@
 <template>
-  <Transition name="sheet-fade">
+  <!-- Desktop Inline Inspector Mode (variant === 'inline') -->
+  <div
+    v-if="variant === 'inline'"
+    class="vs-inline"
+  >
     <div
-      v-if="app"
-      class="version-sheet-overlay"
-      @click.self="emit('close')"
+      v-if="!app"
+      class="vs-inline-empty"
     >
-      <Transition name="sheet-slide">
-        <div
-          v-if="app"
-          class="version-sheet"
-        >
-          <div
-            class="version-sheet__handle"
-            @click="emit('close')"
-          />
+      <div class="vs-inline-empty__icon">
+        <SvgIcon
+          class="h-7 w-7"
+          :icon="documentIcon"
+        />
+      </div>
+      <div class="vs-inline-empty__title">
+        选择一个应用查看历史版本
+      </div>
+      <div class="vs-inline-empty__desc">
+        在左侧列表中点击任意应用，即可查看历史版本、添加无框收藏备注或扫码 OTA 安装
+      </div>
+    </div>
 
-          <div class="version-sheet__header">
-            <img
-              v-if="!app.isDirectAppId && (app.artworkUrl100 || app.artworkUrl60)"
-              :src="app.artworkUrl100 || app.artworkUrl60"
-              :alt="app.trackName"
-              class="version-sheet__icon"
-            >
-            <div
-              v-else
-              class="version-sheet__icon version-sheet__icon--placeholder"
-            >
-              <SvgIcon
-                class="w-6 h-6 text-txt-secondary"
-                :icon="documentIcon"
-              />
-            </div>
-            <div class="version-sheet__header-info">
-              <h3 class="version-sheet__app-name">
-                {{ app.trackName }}
-              </h3>
-              <p class="version-sheet__app-meta">
-                {{ app.artistName }}
-              </p>
-            </div>
+    <div
+      v-else
+      class="vs-panel vs-panel--inline"
+    >
+      <div class="vs-header">
+        <img
+          v-if="!app.isDirectAppId && (app.artworkUrl100 || app.artworkUrl60)"
+          :src="app.artworkUrl100 || app.artworkUrl60"
+          :alt="app.trackName"
+          class="vs-icon"
+        >
+        <div
+          v-else
+          class="vs-icon vs-icon--placeholder"
+        >
+          <SvgIcon
+            class="h-6 w-6"
+            :icon="documentIcon"
+          />
+        </div>
+
+        <div class="vs-header-info">
+          <h3 class="vs-app-name">
+            {{ app.trackName }}
+          </h3>
+          <button
+            v-if="app.bundleId"
+            type="button"
+            class="vs-bundle font-mono"
+            title="点击复制 Bundle ID"
+            @click="copyBundleId"
+          >
+            {{ app.bundleId }}
+          </button>
+          <p
+            v-else
+            class="vs-artist"
+          >
+            {{ app.artistName || `App ID: ${appid}` }}
+          </p>
+          <div class="vs-badges">
+            <span
+              v-if="accountRegionLabel"
+              class="vs-pill"
+            >{{ accountRegionLabel }}</span>
             <button
-              class="version-sheet__close"
-              @click="emit('close')"
+              v-if="archivedVersionCount > 0 || filterStarOnly"
+              type="button"
+              class="vs-pill vs-pill--btn"
+              :class="{ 'is-active': filterStarOnly }"
+              @click="filterStarOnly = !filterStarOnly"
             >
-              <SvgIcon
-                class="w-5 h-5"
-                :icon="closeIcon"
-              />
+              ★ 已收藏 {{ archivedVersionCount }} 个版本
             </button>
           </div>
+        </div>
+      </div>
 
-          <div class="version-sheet__body">
-            <div class="version-sheet__section version-sheet__section--versions">
+      <div class="vs-body">
+        <!-- Inline Purchase / Claim Gate -->
+        <div
+          v-if="versionsFetched && !checkingPurchaseStatus && (purchaseRequired || downloadBlockedReason)"
+          class="vs-gate"
+          :class="claimRequired ? 'vs-gate--accent' : 'vs-gate--warn'"
+        >
+          <span class="vs-gate__text">{{ downloadBlockedReason || '当前账号尚未拥有此应用' }}</span>
+          <button
+            v-if="purchaseRequired"
+            type="button"
+            class="vs-gate__btn"
+            :disabled="accountMissing || (claimRequired && claimingSelectedApp)"
+            @click="emit('buy-or-claim')"
+          >
+            {{ claimRequired && claimingSelectedApp ? '领取中…' : purchaseActionLabel }}
+          </button>
+        </div>
+
+        <VersionPicker
+          :key="appid || app?.trackId || 'none'"
+          :versions="versions"
+          :selected-version="selectedVersion"
+          :versions-fetched="versionsFetched"
+          :fetching-versions="fetchingVersions"
+          :appid="appid"
+          :format-file-size="formatFileSize"
+          :favorited-version-ids="favoritedVersionIds"
+          :version-notes-map="versionNotesMap"
+          :downloaded-version-ids="downloadedVersionIds"
+          :filter-star-only="filterStarOnly"
+          :is-desktop="true"
+          @version-selected="(id, ver) => emit('version-selected', id, ver)"
+          @manual-version-submit="emit('manual-version-submit', $event)"
+          @favorite-version="emit('favorite-version', $event)"
+          @save-note="emit('save-note', $event)"
+          @unfavorite-version="emit('unfavorite-version', $event)"
+        />
+      </div>
+
+      <div
+        v-if="versionsFetched && versions.length > 0"
+        class="vs-footer"
+      >
+        <button
+          v-if="purchaseRequired"
+          type="button"
+          class="vs-cta vs-cta--primary vs-cta--full"
+          :disabled="accountMissing || checkingPurchaseStatus || (claimRequired && claimingSelectedApp)"
+          @click="emit('buy-or-claim')"
+        >
+          {{ claimRequired && claimingSelectedApp ? '领取中…' : purchaseActionLabel }}
+        </button>
+        <button
+          v-else-if="showCurrentVersionProgressCard"
+          type="button"
+          class="vs-cta vs-cta--primary vs-cta--full is-busy"
+          disabled
+        >
+          {{ currentVersionProgressButtonLabel }}
+        </button>
+        <template v-else>
+          <button
+            type="button"
+            class="vs-cta vs-cta--secondary"
+            :disabled="accountMissing || downloadBlocked"
+            @click="isCurrentVersionDownloaded ? emit('download-ipa') : emit('download')"
+          >
+            <SvgIcon
+              v-if="isCurrentVersionDownloaded"
+              class="h-4 w-4"
+              :icon="checkIcon"
+            />
+            <span>{{ isCurrentVersionDownloaded ? '下载本地 IPA' : '仅下载 IPA' }}</span>
+          </button>
+          <button
+            type="button"
+            class="vs-cta vs-cta--primary"
+            :disabled="accountMissing || downloadBlocked"
+            @click="isCurrentVersionDownloaded ? emit('install-ipa') : emit('install')"
+          >
+            <span>{{ isCurrentVersionDownloaded ? '扫码 OTA 安装' : '下载并安装' }}</span>
+          </button>
+        </template>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile Bottom Sheet Mode (variant === 'sheet') -->
+  <Teleport
+    v-else
+    to="body"
+  >
+    <Transition name="sheet-fade">
+      <div
+        v-if="app"
+        class="vs-overlay"
+        @click.self="emit('close')"
+      >
+        <Transition name="sheet-slide">
+          <div
+            v-if="app"
+            class="vs-panel vs-panel--sheet"
+          >
+            <div
+              class="vs-grabber"
+              @click="emit('close')"
+            />
+
+            <div class="vs-header">
+              <img
+                v-if="!app.isDirectAppId && (app.artworkUrl100 || app.artworkUrl60)"
+                :src="app.artworkUrl100 || app.artworkUrl60"
+                :alt="app.trackName"
+                class="vs-icon"
+              >
+              <div
+                v-else
+                class="vs-icon vs-icon--placeholder"
+              >
+                <SvgIcon
+                  class="h-6 w-6"
+                  :icon="documentIcon"
+                />
+              </div>
+
+              <div class="vs-header-info">
+                <h3 class="vs-app-name">
+                  {{ app.trackName }}
+                </h3>
+                <button
+                  v-if="app.bundleId"
+                  type="button"
+                  class="vs-bundle font-mono"
+                  @click="copyBundleId"
+                >
+                  {{ app.bundleId }}
+                </button>
+                <p
+                  v-else
+                  class="vs-artist"
+                >
+                  {{ app.artistName || `App ID: ${appid}` }}
+                </p>
+                <div class="vs-badges">
+                  <span
+                    v-if="accountRegionLabel"
+                    class="vs-pill"
+                  >{{ accountRegionLabel }}</span>
+                  <button
+                    v-if="archivedVersionCount > 0 || filterStarOnly"
+                    type="button"
+                    class="vs-pill vs-pill--btn"
+                    :class="{ 'is-active': filterStarOnly }"
+                    @click="filterStarOnly = !filterStarOnly"
+                  >
+                    ★ 已收藏 {{ archivedVersionCount }} 个版本
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                class="vs-close"
+                aria-label="关闭"
+                @click="emit('close')"
+              >
+                <SvgIcon
+                  class="h-4 w-4"
+                  :icon="closeIcon"
+                />
+              </button>
+            </div>
+
+            <div class="vs-body">
+              <div
+                v-if="versionsFetched && !checkingPurchaseStatus && (purchaseRequired || downloadBlockedReason)"
+                class="vs-gate"
+                :class="claimRequired ? 'vs-gate--accent' : 'vs-gate--warn'"
+              >
+                <span class="vs-gate__text">{{ downloadBlockedReason || '当前账号尚未拥有此应用' }}</span>
+                <button
+                  v-if="purchaseRequired"
+                  type="button"
+                  class="vs-gate__btn"
+                  :disabled="accountMissing || (claimRequired && claimingSelectedApp)"
+                  @click="emit('buy-or-claim')"
+                >
+                  {{ claimRequired && claimingSelectedApp ? '领取中…' : purchaseActionLabel }}
+                </button>
+              </div>
+
               <VersionPicker
+                :key="appid || app?.trackId || 'none'"
                 :versions="versions"
                 :selected-version="selectedVersion"
                 :versions-fetched="versionsFetched"
                 :fetching-versions="fetchingVersions"
                 :appid="appid"
                 :format-file-size="formatFileSize"
-                @version-selected="emit('version-selected', $event)"
-                @manual-version-request="emit('manual-version-request')"
+                :favorited-version-ids="favoritedVersionIds"
+                :version-notes-map="versionNotesMap"
+                :downloaded-version-ids="downloadedVersionIds"
+                :filter-star-only="filterStarOnly"
+                :is-desktop="false"
+                @version-selected="(id, ver) => emit('version-selected', id, ver)"
+                @manual-version-submit="emit('manual-version-submit', $event)"
+                @favorite-version="emit('favorite-version', $event)"
+                @save-note="emit('save-note', $event)"
+                @unfavorite-version="emit('unfavorite-version', $event)"
               />
             </div>
 
             <div
-              v-if="versionsFetched && !checkingPurchaseStatus && (purchaseRequired || downloadBlockedReason)"
-              class="version-sheet__section"
+              v-if="versionsFetched && versions.length > 0"
+              class="vs-footer"
             >
-              <div class="download-disabled-hint">
-                ⚠️ {{ downloadBlockedReason }}
-              </div>
-            </div>
-
-            <div
-              v-if="versionsFetched && !purchaseRequired"
-              class="version-sheet__section"
-            >
-              <label class="version-sheet__note-label">备注</label>
-              <MobileInput
-                :model-value="versionNote"
-                placeholder="可选，给这个版本加个备注..."
-                clearable
-                class="version-sheet__note-input"
-                @update:model-value="emit('update:versionNote', $event)"
-              />
-              <p class="version-sheet__note-hint">
-                备注仅在收藏后展示，不填写则为空
-              </p>
-            </div>
-
-            <ProgressPanel
-              :download-url="currentVersionDownloadUrl"
-              :install-url="currentVersionInstallUrl"
-              :file-size="currentVersionFileSize"
-              :ota-installable="currentVersionOtaInstallable"
-              :install-method="currentVersionInstallMethod"
-              :inspection="currentVersionInspection"
-              :is-https="isHttps"
-              :current-protocol="currentProtocol"
-              @download-ipa="emit('download-ipa')"
-              @install-ipa="emit('install-ipa')"
-            />
-          </div>
-
-          <div
-            v-if="versionsFetched && versions.length > 0"
-            class="version-sheet__actions"
-            :class="{ 'version-sheet__actions--purchase': purchaseRequired }"
-          >
-            <MobileButton
-              v-if="purchaseRequired"
-              :disabled="accountMissing || checkingPurchaseStatus"
-              :loading="claimRequired && claimingSelectedApp"
-              :title="checkingPurchaseStatus ? '正在检测购买状态…' : ''"
-              type="primary"
-              class="version-sheet__purchase-btn version-sheet__purchase-btn--dock"
-              @click="emit('buy-or-claim')"
-            >
-              <template #icon>
-                <i><ArrowRight /></i>
-              </template>
-              {{ purchaseActionLabel }}
-            </MobileButton>
-            <template v-else>
               <button
-                v-if="showCurrentVersionProgressCard"
-                class="version-sheet__action-btn version-sheet__action-btn--progress"
-                disabled
-                aria-disabled="true"
+                v-if="purchaseRequired"
+                type="button"
+                class="vs-cta vs-cta--primary vs-cta--full"
+                :disabled="accountMissing || checkingPurchaseStatus || (claimRequired && claimingSelectedApp)"
+                @click="emit('buy-or-claim')"
               >
-                <i><component :is="currentVersionProgressMode === 'installing' ? Install : Download" /></i>
-                <span>{{ currentVersionProgressButtonLabel }}</span>
+                {{ claimRequired && claimingSelectedApp ? '领取中…' : purchaseActionLabel }}
+              </button>
+              <button
+                v-else-if="showCurrentVersionProgressCard"
+                type="button"
+                class="vs-cta vs-cta--primary vs-cta--full is-busy"
+                disabled
+              >
+                {{ currentVersionProgressButtonLabel }}
               </button>
               <template v-else>
                 <button
-                  class="version-sheet__action-btn version-sheet__action-btn--secondary"
-                  :disabled="accountMissing || downloadBlocked || isCurrentVersionDownloaded"
-                  :class="{ 'is-disabled': downloadBlocked || isCurrentVersionDownloaded }"
-                  :title="downloadButtonTitle"
-                  @click="emit('download')"
+                  type="button"
+                  class="vs-cta vs-cta--secondary"
+                  :disabled="accountMissing || downloadBlocked"
+                  @click="isCurrentVersionDownloaded ? emit('download-ipa') : emit('download')"
                 >
-                  <template v-if="isCurrentVersionDownloaded">
-                    <SvgIcon
-                      class="h-4 w-4"
-                      :icon="checkIcon"
-                    />
-                    <span>已下载</span>
-                  </template>
-                  <template v-else>
-                    <i><Download /></i>
-                    <span>下载</span>
-                  </template>
+                  <SvgIcon
+                    v-if="isCurrentVersionDownloaded"
+                    class="h-4 w-4"
+                    :icon="checkIcon"
+                  />
+                  <span>{{ isCurrentVersionDownloaded ? '下载 IPA' : '仅下载' }}</span>
                 </button>
                 <button
-                  class="version-sheet__action-btn version-sheet__action-btn--primary"
+                  type="button"
+                  class="vs-cta vs-cta--primary"
                   :disabled="accountMissing || downloadBlocked"
-                  :class="{ 'is-disabled': downloadBlocked }"
-                  :title="installButtonTitle"
-                  @click="emit('install')"
+                  @click="isCurrentVersionDownloaded ? emit('install-ipa') : emit('install')"
                 >
-                  <i><Install /></i>
-                  <span>安装</span>
+                  <span>{{ isCurrentVersionDownloaded ? '立即安装' : '下载并安装' }}</span>
                 </button>
               </template>
-              <button
-                class="version-sheet__action-btn version-sheet__action-btn--fav"
-                :class="{ 'is-active': isCurrentAppFavorited }"
-                :disabled="favoriteLoading || downloading"
-                @click="emit('toggle-favorite')"
-              >
-                <i><component :is="isCurrentAppFavorited ? StarFilled : Star" /></i>
-              </button>
-            </template>
+            </div>
           </div>
-        </div>
-      </Transition>
-    </div>
-  </Transition>
+        </Transition>
+      </div>
+    </Transition>
+  </Teleport>
 </template>
 
 <script setup>
-import { computed } from 'vue'
-
-import { ArrowRight, Download, Install, Star, StarFilled } from './icons'
-import MobileButton from './MobileButton.vue'
-import MobileInput from './MobileInput.vue'
-import ProgressPanel from './ProgressPanel.vue'
+import { computed, ref, watch } from 'vue'
 import SvgIcon from './SvgIcon.vue'
 import VersionPicker from './VersionPicker.vue'
+import { Toast } from './MobileToast.vue'
 import checkIcon from '../assets/icons/check.svg?raw'
 import closeIcon from '../assets/icons/close.svg?raw'
 import documentIcon from '../assets/icons/document.svg?raw'
 
 const props = defineProps({
+  variant: { type: String, default: 'sheet' }, // 'sheet' | 'inline'
   app: { type: Object, default: null },
   versions: { type: Array, default: () => [] },
   selectedVersion: { type: String, default: '' },
@@ -203,63 +365,113 @@ const props = defineProps({
   formatFileSize: { type: Function, required: true },
   purchaseRequired: { type: Boolean, default: false },
   downloadBlockedReason: { type: String, default: '' },
-  versionNote: { type: String, default: '' },
-  currentVersionDownloadUrl: { type: String, default: '' },
-  currentVersionInstallUrl: { type: String, default: '' },
-  currentVersionFileSize: { type: Number, default: 0 },
-  currentVersionOtaInstallable: { type: Boolean, default: false },
-  currentVersionInstallMethod: { type: String, default: '' },
-  currentVersionInspection: { type: Object, default: null },
-  isHttps: { type: Boolean, default: false },
-  currentProtocol: { type: String, default: '' },
   selectedAccount: { type: [Number, String, null], default: null },
+  accountRegionLabel: { type: String, default: '' },
   checkingPurchaseStatus: { type: Boolean, default: false },
   claimRequired: { type: Boolean, default: false },
   claimingSelectedApp: { type: Boolean, default: false },
-  purchaseActionLabel: { type: String, default: '' },
+  purchaseActionLabel: { type: String, default: '获取' },
   showCurrentVersionProgressCard: { type: Boolean, default: false },
-  currentVersionProgressMode: { type: String, default: 'downloading' },
   currentVersionProgressButtonLabel: { type: String, default: '' },
   downloadBlocked: { type: Boolean, default: false },
   isCurrentVersionDownloaded: { type: Boolean, default: false },
-  isCurrentAppFavorited: { type: Boolean, default: false },
-  favoriteLoading: { type: Boolean, default: false },
-  downloading: { type: Boolean, default: false }
+  favoritedVersionIds: { type: Object, default: () => new Set() },
+  versionNotesMap: { type: Object, default: () => ({}) },
+  downloadedVersionIds: { type: Object, default: () => new Set() }
 })
 
 const emit = defineEmits([
   'close',
   'version-selected',
   'manual-version-request',
-  'update:versionNote',
+  'manual-version-submit',
   'download-ipa',
   'install-ipa',
   'buy-or-claim',
   'download',
   'install',
-  'toggle-favorite'
+  'favorite-version',
+  'save-note',
+  'unfavorite-version'
 ])
 
+const filterStarOnly = ref(false)
+
 const accountMissing = computed(() => !props.selectedAccount && props.selectedAccount !== 0)
+const archivedVersionCount = computed(() =>
+  props.favoritedVersionIds instanceof Set ? props.favoritedVersionIds.size : 0
+)
 
-const downloadButtonTitle = computed(() => {
-  if (props.downloadBlocked) return props.checkingPurchaseStatus ? '正在检测购买状态…' : '请先获取应用'
-  return props.isCurrentVersionDownloaded ? '已下载' : '下载 IPA'
+watch(() => props.app?.trackId, () => {
+  filterStarOnly.value = false
 })
 
-const installButtonTitle = computed(() => {
-  if (props.downloadBlocked) return props.checkingPurchaseStatus ? '正在检测购买状态…' : '请先获取应用'
-  return '安装到设备'
+watch(archivedVersionCount, (count) => {
+  if (count === 0) {
+    filterStarOnly.value = false
+  }
 })
+
+async function copyBundleId() {
+  if (!props.app?.bundleId) return
+  try {
+    await navigator.clipboard.writeText(props.app.bundleId)
+    Toast.success(`已复制 ${props.app.bundleId}`)
+  } catch {
+    Toast.info(props.app.bundleId)
+  }
+}
 </script>
 
 <style scoped>
-.version-sheet-overlay {
+.vs-inline {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+}
+
+.vs-inline-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 32px;
+  gap: 8px;
+}
+
+.vs-inline-empty__icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: var(--fill-4);
+  color: var(--label-3);
+  display: grid;
+  place-items: center;
+  margin-bottom: 4px;
+}
+
+.vs-inline-empty__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--label-1);
+}
+
+.vs-inline-empty__desc {
+  max-width: 300px;
+  font-size: 12.5px;
+  color: var(--label-2);
+  line-height: 1.5;
+}
+
+.vs-overlay {
   position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  inset: 0;
   background: var(--overlay-sheet);
   z-index: 1000;
   display: flex;
@@ -267,333 +479,268 @@ const installButtonTitle = computed(() => {
   justify-content: center;
 }
 
-.version-sheet {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  width: min(100%, 720px);
-  max-height: min(82svh, calc(100dvh - 12px));
-  background: var(--color-surface);
-  border-radius: 20px 20px 0 0;
+.vs-panel {
   display: flex;
   flex-direction: column;
+  min-height: 0;
   overflow: hidden;
-  box-shadow: var(--shadow-dialog);
 }
 
-.version-sheet__handle {
- width: 36px;
- height: 4px;
- background: var(--color-border-divider);
- border-radius: 2px;
- margin: 10px auto 6px;
- cursor: pointer;
- flex-shrink: 0;
+.vs-panel--inline {
+  flex: 1;
+  height: 100%;
+  background: var(--bg-surface);
 }
 
-.version-sheet__header {
- display: flex;
- align-items: center;
- gap: 12px;
- padding: 8px 20px 12px;
- flex-shrink: 0;
+.vs-panel--sheet {
+  width: min(100%, 640px);
+  max-height: min(88dvh, calc(100dvh - 16px));
+  background: var(--bg-canvas);
+  border-radius: 20px 20px 0 0;
+  box-shadow: var(--shadow-sheet);
 }
 
-.version-sheet__icon {
- width: 48px;
- height: 48px;
- border-radius: 12px;
- object-fit: cover;
- flex-shrink: 0;
+.vs-grabber {
+  width: 36px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--label-3);
+  margin: 9px auto 4px;
+  cursor: pointer;
+  flex-shrink: 0;
 }
 
-.version-sheet__icon--placeholder {
- background: var(--color-surface-muted);
- border: 1px solid var(--color-border);
- display: flex;
- align-items: center;
- justify-content: center;
+.vs-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 18px 14px;
+  border-bottom: 0.5px solid var(--separator-hairline);
+  background: var(--bg-surface);
+  flex-shrink: 0;
 }
 
-.version-sheet__header-info {
- flex: 1;
- min-width: 0;
+.vs-panel--sheet .vs-header {
+  background: transparent;
 }
 
-.version-sheet__app-name {
- font-size: 17px;
- font-weight: 700;
- color: var(--color-text);
- line-height: 1.3;
- overflow: hidden;
- text-overflow: ellipsis;
- white-space: nowrap;
+.vs-icon {
+  width: 54px;
+  height: 54px;
+  border-radius: 13px;
+  object-fit: cover;
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 0.5px var(--separator-hairline);
 }
 
-.version-sheet__app-meta {
- font-size: 13px;
- color: var(--color-text-muted);
- line-height: 1.3;
- margin-top: 2px;
- overflow: hidden;
- text-overflow: ellipsis;
- white-space: nowrap;
+.vs-icon--placeholder {
+  background: var(--fill-3);
+  color: var(--label-2);
+  display: grid;
+  place-items: center;
 }
 
-.version-sheet__close {
- width: 32px;
- height: 32px;
- display: flex;
- align-items: center;
- justify-content: center;
- border: none;
- background: var(--color-surface-muted);
- border-radius: 50%;
- cursor: pointer;
- color: var(--color-text-muted);
- flex-shrink: 0;
- transition: background 0.2s;
+.vs-header-info {
+  flex: 1;
+  min-width: 0;
 }
 
-.version-sheet__close:active {
-  background: var(--color-border);
+.vs-app-name {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--label-1);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.version-sheet__body {
+.vs-bundle,
+.vs-artist {
+  display: block;
+  max-width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--label-2);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vs-bundle {
+  cursor: pointer;
+}
+
+.vs-bundle:hover {
+  color: var(--accent-ink);
+}
+
+.vs-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.vs-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--fill-3);
+  color: var(--label-2);
+}
+
+.vs-pill--btn {
+  border: none;
+  cursor: pointer;
+}
+
+.vs-pill--btn.is-active {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+}
+
+.vs-close {
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: var(--r-pill);
+  background: var(--fill-3);
+  color: var(--label-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.vs-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
-  padding-bottom: 8px;
+  padding: 12px 16px 18px;
 }
 
-.version-sheet__section {
-  padding: 0 20px;
+.vs-gate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-radius: var(--r-md);
+  padding: 10px 12px;
   margin-bottom: 12px;
+  font-size: 12.5px;
+  line-height: 1.4;
 }
 
-.version-sheet__section--versions {
-  margin-bottom: 0;
+.vs-gate--accent {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
 }
 
-.version-sheet__section:has(.version-sheet__note-input) {
-  margin-bottom: 0;
+.vs-gate--warn {
+  background: var(--warning-tint);
+  color: var(--warning-ink);
 }
 
-.version-sheet__purchase-btn {
- width: 100%;
- margin-top: 8px;
- border-radius: 10px;
- height: 44px;
+.vs-gate__text {
+  flex: 1;
+  min-width: 0;
 }
 
-.version-sheet__purchase-btn--dock {
- margin-top: 0;
- height: 48px;
-}
-
-.version-sheet__note-label {
-  font-size: 13px;
+.vs-gate__btn {
+  border: none;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 12px;
   font-weight: 600;
-  color: var(--color-text);
-  display: block;
-  margin-bottom: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
 }
 
-.version-sheet__note-input {
+.vs-footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  background: var(--material-bar);
+  -webkit-backdrop-filter: var(--blur-bar);
+  backdrop-filter: var(--blur-bar);
+  border-top: 0.5px solid var(--separator-hairline);
+  flex-shrink: 0;
+}
+
+.vs-panel--inline .vs-footer {
+  padding-bottom: 14px;
+  background: var(--bg-surface);
+}
+
+.vs-cta {
+  flex: 1;
+  height: 46px;
+  border: none;
+  border-radius: var(--r-sm);
+  font-size: 15px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: transform var(--dur-fast) var(--ease-ios), opacity var(--dur-fast) ease;
+}
+
+.vs-cta:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.vs-cta:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.vs-cta--secondary {
+  background: var(--fill-3);
+  color: var(--accent-ink);
+}
+
+.vs-cta--primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  flex: 1.15;
+}
+
+.vs-cta--full {
   width: 100%;
 }
 
-.version-sheet__note-hint {
-  font-size: 11px;
-  color: var(--color-text-tertiary);
-  margin-top: 4px;
-}
-
-.version-sheet__actions {
-  position: sticky;
-  bottom: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 20px;
-  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-  border-top: 1px solid var(--color-border);
-  background: var(--color-surface);
-  box-shadow: 0 -8px 24px rgba(var(--rgb-slate-900), 0.06);
-  flex-shrink: 0;
-  z-index: 2;
-  min-height: 48px;
-  transition: all 0.2s ease;
-}
-
-.version-sheet__actions--purchase {
- display: block;
-}
-
-.version-sheet__action-btn {
- display: flex;
- align-items: center;
- justify-content: center;
- gap: 6px;
- border: none;
- border-radius: 10px;
- height: 44px;
- font-size: 14px;
- font-weight: 600;
- cursor: pointer;
- transition: all 0.15s ease;
- flex: 1;
- min-width: 0;
-}
-
-.version-sheet__action-btn i,
-.version-sheet__action-btn svg {
- width: 18px;
- height: 18px;
- flex-shrink: 0;
-}
-
-.version-sheet__action-btn--secondary {
-  background: var(--color-surface-muted);
-  color: var(--color-text);
-  border: 1px solid var(--color-border);
-}
-
-.version-sheet__action-btn--secondary:active {
-  background: var(--color-surface-hover);
-}
-
-.version-sheet__action-btn--secondary.is-disabled {
- opacity: 0.5;
- cursor: not-allowed;
-}
-
-.version-sheet__action-btn--primary {
-  background: var(--color-primary);
-  color: var(--color-text-inverse);
-  flex: 1.3;
-}
-
-.version-sheet__action-btn--primary:active {
-  background: var(--color-primary-hover);
-}
-
-.version-sheet__action-btn--primary.is-disabled {
- opacity: 0.5;
- cursor: not-allowed;
-}
-
-.version-sheet__action-btn--progress {
-  background: var(--color-primary);
-  color: var(--color-text-inverse);
-  flex: 1;
-  cursor: not-allowed;
-  opacity: 0.92;
-}
-
-.version-sheet__action-btn--progress[disabled] {
-  pointer-events: none;
-}
-
-.version-sheet__action-btn--fav {
-  background: var(--color-warning-soft);
-  color: var(--color-warning-dark);
-  width: 48px;
-  flex: none;
-}
-
-.version-sheet__action-btn--fav:active {
-  background: var(--color-warning-border);
-}
-
-.version-sheet__action-btn--fav.is-active {
-  background: var(--color-warning);
-  color: var(--color-text-inverse);
-}
-
-.sheet-fade-enter-active {
- transition: opacity 0.25s ease;
-}
-
+.sheet-fade-enter-active,
 .sheet-fade-leave-active {
- transition: opacity 0.2s ease;
+  transition: opacity 0.22s ease;
 }
 
 .sheet-fade-enter-from,
 .sheet-fade-leave-to {
- opacity: 0;
+  opacity: 0;
 }
 
-.sheet-slide-enter-active {
- transition: transform 0.3s cubic-bezier(0.32, 0.72, 0, 1);
-}
-
+.sheet-slide-enter-active,
 .sheet-slide-leave-active {
- transition: transform 0.2s cubic-bezier(0.32, 0.72, 0, 1);
+  transition: transform var(--dur-sheet) var(--ease-ios);
 }
 
 .sheet-slide-enter-from,
 .sheet-slide-leave-to {
- transform: translateY(100%);
-}
-
-.dark .version-sheet {
-  background: var(--color-surface);
-  box-shadow: var(--shadow-dialog);
-}
-
-.dark .version-sheet__handle {
-  background: var(--color-border-handle);
-}
-
-.dark .version-sheet__app-name {
- color: var(--color-text);
-}
-
-.dark .version-sheet__app-meta {
- color: var(--color-text-muted);
-}
-
-.dark .version-sheet__close {
- background: var(--color-surface-muted);
- color: var(--color-text-muted);
-}
-
-.dark .version-sheet__close:active {
-  background: var(--color-border);
-}
-
-.dark .version-sheet__note-label {
- color: var(--color-text);
-}
-
-.dark .version-sheet__actions {
-  border-top-color: var(--color-surface-muted);
-  background: var(--color-surface);
-}
-
-.dark .version-sheet__action-btn--secondary {
-  background: var(--color-surface-muted);
-  color: var(--color-text);
-  border-color: var(--color-border);
-}
-
-.dark .version-sheet__action-btn--fav {
-  background: var(--color-warning-soft);
-  color: var(--color-warning);
-}
-
-.dark .version-sheet__action-btn--fav.is-active {
-  background: var(--color-warning);
-  color: var(--color-text-inverse);
-}
-
-.dark .download-disabled-hint {
-  background: var(--color-danger-bg-dark);
-  border-color: var(--color-surface-muted);
-  color: var(--color-text-muted);
+  transform: translateY(100%);
 }
 </style>

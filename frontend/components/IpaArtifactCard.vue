@@ -1,106 +1,178 @@
 <template>
-  <div class="queue-item queue-item--done">
-    <!-- Icon -->
-    <AppArtwork
-      :src="item.artworkUrl"
-      :alt="item.appName"
-      :label="item.appName"
-      class="queue-item__icon"
-    />
+  <article
+    class="ipa-card"
+    :class="{ 'is-selected': selected }"
+  >
+    <!-- Full-Width Header (resolves mobile 4-icon crowding, title width ~280pt) -->
+    <div class="ipa-card__head">
+      <label
+        v-if="selectable"
+        class="ipa-check"
+        @click.stop
+      >
+        <input
+          type="checkbox"
+          :checked="selected"
+          @change="emit('toggle-select', item.id)"
+        >
+      </label>
 
-    <!-- Info -->
-    <div class="queue-item__info">
-      <div class="queue-item__name">
-        {{ item.appName }}
-      </div>
-      <div class="queue-item__meta">
-        <span>v{{ item.version || '未知' }}</span>
-        <span>{{ formatFileSize(item.fileSize) }}</span>
-        <span
-          v-if="isUploading"
-          class="queue-item__webdav queue-item__webdav--uploading"
+      <AppArtwork
+        :src="item.artworkUrl"
+        :alt="item.appName"
+        :label="item.appName"
+        class="ipa-card__icon"
+      />
+
+      <div class="ipa-card__info">
+        <div class="ipa-card__name">
+          {{ item.appName || item.fileName || '未知应用' }}
+        </div>
+        <div class="ipa-card__meta font-mono">
+          <span>v{{ item.version || '未知' }}</span>
+          <span>· {{ formatFileSize(item.fileSize) }}</span>
+          <span v-if="formattedDate">· {{ formattedDate }}</span>
+        </div>
+        <div
+          v-if="item.bundleId"
+          class="ipa-card__bundle font-mono"
         >
-          WebDAV {{ uploadProgress }}%
-        </span>
-        <span
-          v-else-if="isUploaded"
-          class="queue-item__webdav queue-item__webdav--done"
-        >
-          已上传 WebDAV
-        </span>
-        <span
-          v-else-if="isUploadFailed"
-          class="queue-item__webdav queue-item__webdav--error"
-          :title="uploadState?.error || 'WebDAV 上传失败'"
-        >
-          WebDAV 失败
-        </span>
+          {{ item.bundleId }}
+        </div>
       </div>
     </div>
 
-    <!-- Actions -->
-    <div class="queue-item__actions">
+    <!-- Live Upload Progress Track -->
+    <div
+      v-if="isUploading"
+      class="ipa-progress-track"
+    >
+      <div
+        class="ipa-progress-fill"
+        :style="{ width: `${Math.min(100, Math.max(4, uploadProgress))}%` }"
+      />
+    </div>
+
+    <!-- Failure Reason Footnote (Opus 5.5 §2.3) -->
+    <div
+      v-if="isUploadFailed"
+      class="ipa-error-footnote"
+    >
+      备份失败：{{ uploadState?.error || '请检查 WebDAV 连接与目录权限后重试' }}
+    </div>
+
+    <!-- 3-Segment Action Footer: [Primary Install] [WebDAV State] [...] -->
+    <div class="ipa-card__foot">
       <button
-        class="q-btn q-btn--download"
-        title="下载"
+        v-if="item.otaInstallable && item.installUrl"
+        type="button"
+        class="ipa-btn ipa-btn--primary"
+        @click="emit('install', item)"
+      >
+        <SvgIcon
+          class="h-3.5 w-3.5"
+          :icon="layersIcon"
+        />
+        <span>安装</span>
+      </button>
+      <button
+        v-else
+        type="button"
+        class="ipa-btn ipa-btn--primary"
         @click="emit('download', item.downloadUrl)"
       >
         <SvgIcon
-          class="h-[14px] w-[14px]"
+          class="h-3.5 w-3.5"
           :icon="downloadIcon"
         />
+        <span>下载 IPA</span>
       </button>
-      <button
-        v-if="item.otaInstallable && item.installUrl"
-        class="q-btn q-btn--install"
-        title="安装"
-        @click="emit('install', item.installUrl)"
-      >
-        <SvgIcon
-          class="h-[14px] w-[14px]"
-          :icon="layersIcon"
-        />
-      </button>
-      <button
-        class="q-btn q-btn--webdav"
-        :class="{
-          'q-btn--webdav-uploading': isUploading,
-          'q-btn--webdav-done': isUploaded,
-          'q-btn--webdav-error': isUploadFailed
-        }"
-        :disabled="isUploading"
-        :title="uploadButtonTitle"
-        :aria-label="uploadButtonTitle"
-        @click="emit('upload-webdav', item)"
-      >
-        <SvgIcon
+
+      <!-- WebDAV Secondary Button State Machine (hidden if WebDAV not configured) -->
+      <template v-if="webdavConfigured">
+        <button
           v-if="isUploading"
-          class="h-[14px] w-[14px] webdav-spin"
-          :icon="spinnerIcon"
-        />
-        <SvgIcon
+          type="button"
+          class="ipa-btn ipa-btn--secondary font-mono"
+          disabled
+        >
+          <SvgIcon
+            class="h-3.5 w-3.5 webdav-spin"
+            :icon="spinnerIcon"
+          />
+          <span>{{ uploadProgress }}%</span>
+        </button>
+
+        <button
+          v-else-if="isUploadFailed"
+          type="button"
+          class="ipa-btn ipa-btn--danger-soft"
+          @click="emit('upload-webdav', item)"
+        >
+          <span>重试</span>
+        </button>
+
+        <button
           v-else-if="isUploaded"
-          class="h-[14px] w-[14px]"
-          :icon="checkIcon"
-        />
-        <SvgIcon
+          type="button"
+          class="ipa-btn ipa-btn--synced"
+          title="已备份到 WebDAV（点击可查看路径或重新上传）"
+          @click="emit('upload-webdav', item)"
+        >
+          <SvgIcon
+            class="h-3.5 w-3.5"
+            :icon="checkIcon"
+          />
+          <span>已备份</span>
+        </button>
+
+        <button
           v-else
-          class="h-[14px] w-[14px]"
-          :icon="cloudUploadIcon"
-        />
-      </button>
+          type="button"
+          class="ipa-btn ipa-btn--secondary"
+          @click="emit('upload-webdav', item)"
+        >
+          <SvgIcon
+            class="h-3.5 w-3.5"
+            :icon="cloudUploadIcon"
+          />
+          <span>备份</span>
+        </button>
+      </template>
+
+      <!-- Overflow Trigger -> Native UActionSheet (zero card reflow jitter!) -->
       <button
-        class="q-btn q-btn--danger"
-        title="删除"
-        @click="emit('remove', item)"
+        type="button"
+        class="ipa-btn ipa-btn--more"
+        aria-label="更多操作"
+        title="更多操作"
+        @click="emit('open-menu', item)"
       >
-        <SvgIcon
-          class="h-[14px] w-[14px]"
-          :icon="trashIcon"
-        />
+        <svg
+          class="h-4 w-4"
+          viewBox="0 0 24 24"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <circle
+            cx="5"
+            cy="12"
+            r="2"
+          />
+          <circle
+            cx="12"
+            cy="12"
+            r="2"
+          />
+          <circle
+            cx="19"
+            cy="12"
+            r="2"
+          />
+        </svg>
       </button>
     </div>
-  </div>
+  </article>
 </template>
 
 <script setup>
@@ -112,14 +184,16 @@ import cloudUploadIcon from '../assets/icons/cloud-upload.svg?raw'
 import downloadIcon from '../assets/icons/download.svg?raw'
 import layersIcon from '../assets/icons/layers.svg?raw'
 import spinnerIcon from '../assets/icons/spinner.svg?raw'
-import trashIcon from '../assets/icons/trash.svg?raw'
 
 const props = defineProps({
   item: { type: Object, required: true },
-  webdavUpload: { type: Object, default: null }
+  webdavUpload: { type: Object, default: null },
+  webdavConfigured: { type: Boolean, default: true },
+  selectable: { type: Boolean, default: false },
+  selected: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['download', 'install', 'upload-webdav', 'remove'])
+const emit = defineEmits(['download', 'install', 'upload-webdav', 'remove', 'open-menu', 'toggle-select'])
 
 const uploadState = computed(() => props.webdavUpload || props.item?.webdavUpload || null)
 const isUploading = computed(() => uploadState.value?.status === 'uploading')
@@ -127,13 +201,14 @@ const isUploaded = computed(() => uploadState.value?.status === 'completed')
 const isUploadFailed = computed(() => uploadState.value?.status === 'failed')
 const uploadProgress = computed(() => Number(uploadState.value?.progress ?? 0))
 
-const uploadButtonTitle = computed(() => {
-  if (isUploading.value) return `WebDAV 上传中（${uploadProgress.value}%）`
-  if (isUploaded.value) return '已上传到 WebDAV（点击可重新上传）'
-  if (isUploadFailed.value) {
-    return `WebDAV 上传失败：${uploadState.value?.error || '点击重试'}`
-  }
-  return '上传到 WebDAV'
+const formattedDate = computed(() => {
+  const raw = props.item?.createdAt || props.item?.created_at || props.item?.modifiedAt || ''
+  if (!raw) return ''
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return ''
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${m}-${day}`
 })
 
 const formatFileSize = (bytes) => {
@@ -147,209 +222,176 @@ const formatFileSize = (bytes) => {
 </script>
 
 <style scoped>
-.dark .queue-item--done {
- background: var(--color-surface);
- border-color: var(--color-surface-muted);
+.ipa-card {
+  background: var(--bg-surface);
+  border-radius: var(--r-lg);
+  padding: 14px;
+  transition: box-shadow var(--dur-fast) ease;
 }
 
-/* Queue Item */
-.queue-item {
- display: flex;
- align-items: center;
- gap: 12px;
- padding: 12px;
- background: var(--color-surface);
- border: 1px solid var(--color-border);
- border-radius: var(--radius-xl);
- transition: opacity 0.2s ease;
-}
-.queue-item:active {
- opacity: 0.8;
-}
-.dark .queue-item {
- background: var(--color-surface);
- border-color: var(--color-surface-muted);
+.ipa-card.is-selected {
+  box-shadow: 0 0 0 1.5px var(--accent);
 }
 
-/* Icon container — override AppArtwork sizing */
-.queue-item__icon {
-  width: 44px !important;
-  height: 44px !important;
-  border-radius: var(--radius-lg) !important;
+.ipa-card__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ipa-check {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.ipa-check input {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.ipa-card__icon {
+  width: 50px !important;
+  height: 50px !important;
+  border-radius: 12px !important;
   flex-shrink: 0;
 }
 
-/* Info area */
-.queue-item__info {
+.ipa-card__info {
   flex: 1;
   min-width: 0;
 }
 
-.queue-item__name {
- font-size: var(--font-size-body);
- font-weight: 600;
- color: var(--color-text);
- white-space: nowrap;
- overflow: hidden;
- text-overflow: ellipsis;
-}
-.dark .queue-item__name {
- color: var(--color-text);
-}
-
-.queue-item__meta {
- display: flex;
- flex-wrap: wrap;
- column-gap: 10px;
- row-gap: 2px;
- font-size: var(--font-size-micro);
- color: var(--color-text-muted);
- margin-top: 2px;
-}
-.dark .queue-item__meta {
- color: var(--color-text-muted);
+.ipa-card__name {
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--label-1);
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
-.queue-item__webdav {
-  font-weight: 500;
+.ipa-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--label-2);
+  margin-top: 3px;
+}
+
+.ipa-card__bundle {
+  font-size: 11px;
+  color: var(--label-3);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.queue-item__webdav--uploading {
-  color: var(--color-blue);
-}
-.queue-item__webdav--done {
-  color: var(--color-success);
-}
-.queue-item__webdav--error {
-  color: var(--color-danger);
+
+.ipa-progress-track {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--fill-3);
+  overflow: hidden;
+  margin-top: 10px;
 }
 
-/* Actions */
-.queue-item__actions {
+.ipa-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--success);
+  transition: width 0.25s ease;
+}
+
+.ipa-error-footnote {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--danger-ink);
+  line-height: 1.4;
+}
+
+.ipa-card__foot {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 0.5px solid var(--separator-hairline);
   display: flex;
-  gap: 4px;
-  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
 }
 
-/* Action button base */
-.q-btn {
- width: 32px;
- height: 32px;
- border-radius: var(--radius-base);
- border: 1px solid var(--color-border);
- background: var(--color-surface);
- color: var(--color-text-muted);
- font-size: var(--font-size-body);
- display: flex;
- align-items: center;
- justify-content: center;
- cursor: pointer;
- transition: all 0.2s ease;
- -webkit-tap-highlight-color: transparent;
- touch-action: manipulation;
- user-select: none;
- -webkit-user-select: none;
- padding: 0;
- position: relative;
+.ipa-btn {
+  position: relative;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--r-sm);
+  border: none;
+  font-size: 13.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform var(--dur-fast) var(--ease-ios), opacity var(--dur-fast) ease;
 }
 
-@media (pointer: coarse) {
-  .q-btn::before {
-    content: '';
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    min-width: 44px;
-    min-height: 44px;
-    width: 100%;
-    height: 100%;
-  }
-}
-.dark .q-btn {
- background: var(--color-surface);
- border-color: var(--color-surface-muted);
- color: var(--color-text-muted);
-}
-.q-btn:active {
-  opacity: 0.7;
+.ipa-btn::before {
+  content: '';
+  position: absolute;
+  inset: -4px 0;
 }
 
-.q-btn--download {
-  color: var(--color-primary);
-  border-color: var(--color-primary-border);
-}
-.dark .q-btn--download {
-  color: var(--color-primary);
-  border-color: rgba(var(--rgb-brand), 0.3);
-  background: rgba(var(--rgb-brand), 0.15);
+.ipa-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
-.q-btn--install {
-  color: var(--color-primary);
-  border-color: var(--color-primary-border);
-}
-.dark .q-btn--install {
-  color: var(--color-primary);
-  border-color: rgba(var(--rgb-brand), 0.3);
-  background: rgba(var(--rgb-brand), 0.15);
-}
-
-.q-btn:disabled {
+.ipa-btn:disabled {
   opacity: 0.65;
   cursor: default;
 }
 
-.q-btn--webdav {
-  color: var(--color-blue);
-  border-color: var(--color-border);
-}
-.dark .q-btn--webdav {
-  color: var(--color-blue);
-  border-color: rgba(var(--rgb-ios-blue), 0.3);
-  background: var(--color-blue-soft);
+.ipa-btn--primary {
+  flex: 1;
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
-.q-btn--webdav-done {
-  color: var(--color-success);
-  border-color: var(--color-success-border);
-}
-.dark .q-btn--webdav-done {
-  color: var(--color-success);
-  border-color: rgba(var(--rgb-brand), 0.3);
-  background: rgba(var(--rgb-brand), 0.15);
+.ipa-btn--secondary {
+  background: var(--fill-3);
+  color: var(--accent-ink);
 }
 
-.q-btn--webdav-error {
-  color: var(--color-danger);
-  border-color: var(--color-danger-border);
+.ipa-btn--danger-soft {
+  background: var(--danger-tint);
+  color: var(--danger-ink);
 }
-.dark .q-btn--webdav-error {
-  color: var(--color-danger);
-  border-color: rgba(var(--rgb-red), 0.3);
-  background: rgba(var(--rgb-red), 0.15);
+
+.ipa-btn--synced {
+  background: transparent;
+  color: var(--label-2);
+  font-weight: 500;
+  padding: 0 8px;
+}
+
+.ipa-btn--more {
+  width: 36px;
+  padding: 0;
+  background: var(--fill-3);
+  color: var(--label-2);
+  flex-shrink: 0;
 }
 
 .webdav-spin {
-  animation: webdav-rotate 1.1s linear infinite;
+  animation: wd-spin 1s linear infinite;
 }
 
-@keyframes webdav-rotate {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.q-btn--danger {
-  color: var(--color-danger);
-  border-color: var(--color-danger-border);
-}
-.dark .q-btn--danger {
-  color: var(--color-danger);
-  border-color: rgba(var(--rgb-red), 0.3);
-  background: rgba(var(--rgb-red), 0.15);
+@keyframes wd-spin {
+  to { transform: rotate(360deg); }
 }
 </style>

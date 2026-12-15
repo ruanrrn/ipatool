@@ -11,6 +11,7 @@ export const useArchivePublish = ({ githubTokenConfigured, remoteDelistedIds }) 
     appId: '',
     appName: '',
     notes: '',
+    previewJson: '',
     iconDataUrl: '',
     warnings: [],
     loading: false,
@@ -24,6 +25,15 @@ export const useArchivePublish = ({ githubTokenConfigured, remoteDelistedIds }) 
     publishDialog.warnings = prepared.warnings || []
     publishDialog.notes = (prepared.app?.notes || []).join('\n')
     publishDialog.iconDataUrl = prepared.icon_data_url || ''
+    publishDialog.previewJson = JSON.stringify({
+      app_id: prepared.app_id || prepared.app?.id || '',
+      name: prepared.app?.name || '',
+      bundle_id: prepared.app?.bundle_id || '',
+      versions: (prepared.app?.versions || []).slice(0, 5).map(v => ({
+        version: v.version,
+        version_id: v.version_id
+      }))
+    }, null, 2)
     publishDialog.result = null
   }
 

@@ -204,7 +204,8 @@ function createToast(options) {
     message,
     type: options.type || 'info',
     duration: options.duration !== undefined ? options.duration : defaultDuration,
-    closeable: options.closeable !== undefined ? options.closeable : true
+    closeable: options.closeable !== undefined ? options.closeable : true,
+    action: options.action || null
   }
 
   // 内联 Toast 组件定义（用于动态挂载）
@@ -214,7 +215,8 @@ function createToast(options) {
       message: String,
       type: String,
       duration: Number,
-      closeable: Boolean
+      closeable: Boolean,
+      action: Object
     },
     emits: ['close'],
     setup(props, { emit }) {
@@ -282,6 +284,16 @@ function createToast(options) {
           serviceH('span', { class: 'mobile-toast__icon' }, getIcon(props.type)),
           // 内容
           serviceH('span', { class: 'mobile-toast__message' }, props.message),
+          // 可选操作按钮（如 4 秒撤销）
+          props.action && props.action.label ? serviceH('button', {
+            class: 'mobile-toast__action',
+            type: 'button',
+            onClick: () => {
+              const fn = props.action.onClick
+              close()
+              if (typeof fn === 'function') fn()
+            }
+          }, props.action.label) : null,
           // 关闭按钮
           props.closeable ? serviceH('button', {
             class: 'mobile-toast__close',
@@ -508,6 +520,23 @@ export { Toast }
   word-break: break-word;
   overflow-wrap: anywhere;
   padding-right: var(--space-1);
+}
+
+/* 可选操作按钮（如撤销） */
+.mobile-toast__action {
+  border: none;
+  background: transparent;
+  color: var(--accent-ink);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 6px;
+  flex-shrink: 0;
+  border-radius: 6px;
+}
+
+.mobile-toast__action:active {
+  background: var(--fill-4);
 }
 
 /* 关闭按钮 */

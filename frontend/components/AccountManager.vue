@@ -276,13 +276,9 @@ defineExpose({
 .appearance-page {
   display: flex;
   flex-direction: column;
-  min-height: 100svh;
-  min-height: 100dvh;
-  background: var(--color-bg-page);
-}
-
-.dark .appearance-page {
-  background: var(--color-bg);
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-canvas);
 }
 
 .ap-nav {
@@ -291,55 +287,54 @@ defineExpose({
   z-index: 10;
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: calc(56px + env(safe-area-inset-top, 0px));
-  margin: 0 calc(var(--space-5) * -1) 20px;
-  padding: env(safe-area-inset-top, 0px) var(--space-5) 0;
-  background: var(--color-bg-white);
-  border-bottom: 1px solid var(--color-border-light);
+  justify-content: space-between;
+  min-height: calc(50px + env(safe-area-inset-top, 0px));
+  margin: 0;
+  padding: env(safe-area-inset-top, 0px) 16px 0;
+  background: var(--material-bar);
+  -webkit-backdrop-filter: var(--blur-bar);
+  backdrop-filter: var(--blur-bar);
+  border-bottom: 0.5px solid var(--separator-hairline);
   flex-shrink: 0;
-}
-
-.dark .ap-nav {
-  background: var(--color-surface);
-  border-bottom-color: var(--color-border);
 }
 
 .ap-nav__back {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  min-width: 64px;
+  height: 44px;
   border: none;
   background: transparent;
   padding: 0;
   font-size: 15px;
   font-weight: 500;
-  color: var(--color-primary);
+  color: var(--accent-ink);
   cursor: pointer;
 }
 
 .ap-nav__back-icon {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
 }
 
 .ap-nav__title {
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 600;
-  color: var(--color-text);
-}
-
-.dark .ap-nav__title {
-  color: var(--color-text);
+  color: var(--label-1);
 }
 
 .ap-nav__spacer {
-  flex: 1;
+  min-width: 64px;
 }
 
 .ap-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  max-width: 640px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 .ap-section {
@@ -360,15 +355,14 @@ defineExpose({
 }
 
 .ap-card {
-  background: var(--color-surface-muted);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-xl);
+  background: var(--bg-surface);
+  border: none;
+  border-radius: var(--r-lg);
   overflow: hidden;
 }
 
 .dark .ap-card {
-  background: var(--color-surface);
-  border-color: var(--color-surface-muted);
+  background: var(--bg-surface);
 }
 
 .ap-card--form {

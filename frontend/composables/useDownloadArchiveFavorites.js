@@ -60,9 +60,7 @@ export function useDownloadArchiveFavorites({
 
   const getArchivedVersionCount = (appId) => getArchivedVersionSet(appId).size
 
-  const isAppFavorited = (trackId) => {
-    return getArchivedVersionCount(trackId) > 0
-  }
+  const isAppFavorited = (trackId) => getArchivedVersionCount(trackId) > 0
 
   const loadArchivedAppIds = async () => {
     try {
@@ -88,6 +86,137 @@ export function useDownloadArchiveFavorites({
       syncSelectedVersionNote()
     } catch (error) {
       console.warn('Failed to load archive apps:', error)
+    }
+  }
+
+  // Row-level favorite / upsert note for any specific version (Opus 5.5 Reminders workflow)
+  const upsertFavoriteVersion = async (ver, noteText = null, { silent = false, appOverride = null } = {}) => {
+    const app = appOverride || selectedApp.value
+    if (!app?.trackId) return false
+    const appId = String(app.trackId)
+    const versionId = typeof ver === 'string' ? ver : getVersionId(ver)
+    const versionLabel = typeof ver === 'string'
+      ? ver
+      : getVersionLabel(ver, app.version || versionId)
+    if (!versionId) return false
+
+    const cleanNote = noteText !== null && noteText !== undefined
+      ? String(noteText).trim()
+      : (archivedVersionNotes.value[versionId] || '')
+
+    const payload = {
+      app_id: appId,
+      app_name: app.trackName || `App ID: ${appId}`,
+      icon_url: app.artworkUrl100 || app.artworkUrl60 || null,
+      bundle_id: app.bundleId || null,
+      artist_name: app.artistName || null,
+      versions: [{
+        version_id: versionId,
+        version: versionLabel || versionId,
+        description: cleanNote || null
+      }]
+    }
+
+    try {
+      const { response, data } = await apiFetch(`${API_BASE}/archive`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      })
+      if (!response.ok || !data?.ok) {
+        throw new Error(data?.error || `HTTP ${response.status}`)
+      }
+
+      const nextMap = { ...archivedVersionsByApp.value }
+      const nextSet = new Set(getArchivedVersionSet(appId))
+      nextSet.add(versionId)
+      nextMap[appId] = nextSet
+      archivedVersionsByApp.value = nextMap
+
+      const nextNotes = { ...archivedVersionNotes.value }
+      if (cleanNote) nextNotes[versionId] = cleanNote
+      else delete nextNotes[versionId]
+      archivedVersionNotes.value = nextNotes
+
+      if (String(selectedApp.value?.trackId || '') === appId && String(selectedVersion.value) === versionId) {
+        versionNote.value = cleanNote
+      }
+
+      if (!silent) {
+        Toast.success(cleanNote ? `已保存 ${versionLabel} 备注` : `已收藏版本 ${versionLabel}`)
+      }
+      return true
+    } catch (error) {
+      Toast.error(error.message || '保存收藏失败')
+      return false
+    }
+  }
+
+  // Row-level unfavorite with 4s Undo Toast restoring against the captured original app snapshot
+  const unfavoriteVersion = async (ver) => {
+    const app = selectedApp.value
+    if (!app?.trackId) return false
+    const appId = String(app.trackId)
+    const versionId = typeof ver === 'string' ? ver : getVersionId(ver)
+    const versionLabel = typeof ver === 'string'
+      ? ver
+      : getVersionLabel(ver, app.version || versionId)
+    if (!versionId) return false
+
+    const appSnapshot = {
+      trackId: appId,
+      trackName: app.trackName || `App ID: ${appId}`,
+      artworkUrl100: app.artworkUrl100 || null,
+      artworkUrl60: app.artworkUrl60 || null,
+      bundleId: app.bundleId || null,
+      artistName: app.artistName || null,
+      version: app.version || ''
+    }
+    const verSnapshot = typeof ver === 'object' && ver !== null ? { ...ver } : versionId
+    const noteSnapshot = archivedVersionNotes.value[versionId] || ''
+    try {
+      const { data } = await apiFetch(
+        `${API_BASE}/archive/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}`,
+        { method: 'DELETE', credentials: 'include' }
+      )
+      if (!data?.ok) throw new Error(data?.error || '取消收藏失败')
+
+      const nextMap = { ...archivedVersionsByApp.value }
+      const nextSet = new Set(getArchivedVersionSet(appId))
+      nextSet.delete(versionId)
+      if (nextSet.size === 0) delete nextMap[appId]
+      else nextMap[appId] = nextSet
+      archivedVersionsByApp.value = nextMap
+
+      const nextNotes = { ...archivedVersionNotes.value }
+      delete nextNotes[versionId]
+      archivedVersionNotes.value = nextNotes
+
+      if (String(selectedApp.value?.trackId || '') === appId && String(selectedVersion.value) === versionId) {
+        versionNote.value = ''
+      }
+
+      Toast.show({
+        message: `已取消收藏 ${versionLabel || versionId}`,
+        type: 'info',
+        duration: 4200,
+        action: {
+          label: '撤销',
+          onClick: () => {
+            upsertFavoriteVersion(verSnapshot, noteSnapshot, {
+              silent: true,
+              appOverride: appSnapshot
+            }).then((ok) => {
+              if (ok) Toast.success('已恢复收藏与备注')
+            })
+          }
+        }
+      })
+      return true
+    } catch (error) {
+      Toast.error(error.message || '取消收藏失败')
+      return false
     }
   }
 
@@ -129,16 +258,12 @@ export function useDownloadArchiveFavorites({
       const latestVersion = [...versionData.data].sort(compareVersionDesc)[0]
       const versionId = getVersionId(latestVersion)
       const versionLabel = getVersionLabel(latestVersion, versionId)
-      if (!versionId) {
-        throw new Error('版本信息无效')
-      }
+      if (!versionId) throw new Error('版本信息无效')
 
       const { data } = await apiFetch(`${API_BASE}/archive`, {
         method: 'POST',
         credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           app_id: appId,
           app_name: app.trackName || `App ID: ${appId}`,
@@ -172,69 +297,19 @@ export function useDownloadArchiveFavorites({
       return
     }
     if (favoriteLoading.value) return
-
     favoriteLoading.value = true
     try {
-      const appId = String(app.trackId)
-      const { versionId, versionLabel } = getCurrentArchiveVersion()
-
+      const { versionId } = getCurrentArchiveVersion()
       if (!versionId) {
         Toast.warning('请先查询并选择版本后再收藏')
         return
       }
-
-      if (getArchivedVersionSet(appId).has(versionId)) {
-        const { data } = await apiFetch(`${API_BASE}/archive/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}`, {
-          method: 'DELETE',
-          credentials: 'include'
-        })
-        if (!data.ok) throw new Error(data.error || '取消收藏失败')
-
-        const nextMap = { ...archivedVersionsByApp.value }
-        const nextVersions = new Set(getArchivedVersionSet(appId))
-        nextVersions.delete(versionId)
-
-        if (nextVersions.size === 0) {
-          delete nextMap[appId]
-        } else {
-          nextMap[appId] = nextVersions
-        }
-
-        archivedVersionsByApp.value = nextMap
-        Toast.success(`已取消收藏版本 ${versionLabel || versionId}`)
-        return
+      const ver = versions.value.find(item => getVersionId(item) === versionId) || versionId
+      if (getArchivedVersionSet(app.trackId).has(versionId)) {
+        await unfavoriteVersion(ver)
+      } else {
+        await upsertFavoriteVersion(ver, versionNote.value)
       }
-
-      const payload = {
-        app_id: appId,
-        app_name: app.trackName || `App ID: ${appId}`,
-        icon_url: app.artworkUrl100 || app.artworkUrl60 || null,
-        bundle_id: app.bundleId || null,
-        versions: [{
-          version_id: versionId,
-          version: versionLabel || versionId,
-          description: versionNote.value || null
-        }]
-      }
-
-      const { response, data } = await apiFetch(`${API_BASE}/archive`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload)
-      })
-      if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`)
-      if (!data.ok) throw new Error(data.error || '收藏失败')
-      const nextMap = { ...archivedVersionsByApp.value }
-      const nextVersions = new Set(getArchivedVersionSet(appId))
-      nextVersions.add(versionId)
-      nextMap[appId] = nextVersions
-      archivedVersionsByApp.value = nextMap
-      Toast.success(`已收藏版本 ${versionLabel || versionId}`)
-    } catch (error) {
-      Toast.error(error.message || '收藏失败')
     } finally {
       favoriteLoading.value = false
     }
@@ -253,6 +328,8 @@ export function useDownloadArchiveFavorites({
     loadArchivedAppIds,
     quickToggleFavorite,
     toggleFavoriteApp,
+    upsertFavoriteVersion,
+    unfavoriteVersion,
     syncSelectedVersionNote
   }
 }
