@@ -149,3 +149,27 @@ test('buildContributionIssueSubmission uses compact JSON then auto-enrich slimme
   const fullObj = JSON.parse(fullMatch[1])
   assert.equal(fullObj.versions.length, 121)
 })
+
+test('buildContributionIssueSubmission falls back to full clipboard flow when essential versions alone exceed URL cap', () => {
+  const manyLocalVersions = Array.from({ length: 50 }, (_, i) => ({
+    version_id: String(850000000 + i),
+    version: `2.${i}.0`,
+    size_bytes: 20_000_000 + i,
+    description: `本地验证版本 ${i} 无开屏广告`,
+    source: 'local'
+  }))
+
+  const result = buildContributionIssueSubmission({
+    app: { id: '1137819437', name: '爱阅书香', versions: manyLocalVersions },
+    maxUrlLength: 6200
+  })
+
+  assert.equal(result.slimmed, false)
+  assert.equal(result.truncated, true)
+  assert.equal(result.urlBody, '')
+  assert.ok(result.url.length <= 6200)
+  const fullMatch = result.fullBody.match(/```json\n([\s\S]*?)\n```/)
+  assert.ok(fullMatch)
+  const fullObj = JSON.parse(fullMatch[1])
+  assert.equal(fullObj.versions.length, 50)
+})

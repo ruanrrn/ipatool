@@ -12,7 +12,7 @@ use actix_web::{
 };
 use base64::Engine as _;
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::{
     future::{ready, Ready},
     stream, StreamExt, TryStreamExt,
@@ -346,7 +346,7 @@ static LOCAL_DELISTED_CANDIDATES_CACHE: std::sync::LazyLock<LocalDelistedCandida
     std::sync::LazyLock::new(|| RwLock::new(None));
 static WEBDAV_UPLOADS: std::sync::LazyLock<std::sync::RwLock<HashMap<String, WebDAVUploadStatus>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
-type WebDAVRemoteFilesCache = RwLock<Option<(Instant, String, HashSet<String>)>>;
+type WebDAVRemoteFilesCache = RwLock<Option<(Instant, DateTime<Utc>, String, HashSet<String>)>>;
 static WEBDAV_REMOTE_FILES_CACHE: std::sync::LazyLock<WebDAVRemoteFilesCache> =
     std::sync::LazyLock::new(|| RwLock::new(None));
 type ContributingIdsCache = RwLock<Option<(Instant, Vec<String>)>>;
@@ -373,19 +373,83 @@ async fn invalidate_webdav_remote_cache() {
     *cache = None;
 }
 
-fn remote_url_matches_target(
+fn remote_filename_from_url(
     remote_url: &str,
     target: &ipa_webtool_services::webdav::WebDAVTarget,
-) -> bool {
+) -> Option<String> {
     let dir = target.display_dir_url();
     let dir_trimmed = dir.trim_end_matches('/');
     let url_trimmed = remote_url.trim();
     if dir_trimmed.is_empty() || url_trimmed.is_empty() {
-        return false;
+        return None;
     }
-    url_trimmed.strip_prefix(dir_trimmed).is_some_and(|rest| {
-        rest.starts_with('/') && !rest[1..].is_empty() && !rest[1..].contains('/')
-    })
+    let rest = url_trimmed.strip_prefix(dir_trimmed)?;
+    let segment = rest.strip_prefix('/')?;
+    if segment.is_empty() || segment.contains('/') {
+        return None;
+    }
+    let decoded = urlencoding::decode(segment)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| segment.to_string());
+    Some(decoded)
+}
+
+fn remote_url_matches_target(
+    remote_url: &str,
+    target: &ipa_webtool_services::webdav::WebDAVTarget,
+) -> bool {
+    remote_filename_from_url(remote_url, target).is_some()
+}
+
+fn timestamp_not_newer_than(timestamp: Option<&str>, cutoff: DateTime<Utc>) -> bool {
+    match timestamp.and_then(|value| DateTime::parse_from_rfc3339(value).ok()) {
+        Some(parsed) => parsed.with_timezone(&Utc) <= cutoff,
+        None => true,
+    }
+}
+
+fn remote_url_confirmed_present(
+    remote_url: &str,
+    target: &ipa_webtool_services::webdav::WebDAVTarget,
+    remote_listing: Option<&(DateTime<Utc>, HashSet<String>)>,
+    recorded_at: Option<&str>,
+    fallback_file_name: Option<&str>,
+) -> bool {
+    let Some(decoded_name) = remote_filename_from_url(remote_url, target) else {
+        return false;
+    };
+    let Some((listed_at, files)) = remote_listing else {
+        return true;
+    };
+    if files.contains(&decoded_name)
+        || fallback_file_name.is_some_and(|name| files.contains(name))
+    {
+        return true;
+    }
+    // If the upload finished strictly after this cached listing was fetched, don't treat it as stale.
+    !timestamp_not_newer_than(recorded_at, *listed_at)
+}
+
+fn clear_absent_webdav_uploads(
+    target: &ipa_webtool_services::webdav::WebDAVTarget,
+    remote_listing: &(DateTime<Utc>, HashSet<String>),
+) {
+    let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, state| {
+        if state.status != "completed" {
+            return true;
+        }
+        match state.remote_url.as_deref() {
+            Some(url) => remote_url_confirmed_present(
+                url,
+                target,
+                Some(remote_listing),
+                Some(state.updated_at.as_str()),
+                None,
+            ),
+            None => false,
+        }
+    });
 }
 
 fn clear_mismatched_webdav_uploads(target: Option<&ipa_webtool_services::webdav::WebDAVTarget>) {
@@ -405,19 +469,20 @@ fn clear_mismatched_webdav_uploads(target: Option<&ipa_webtool_services::webdav:
 
 async fn fetch_cached_webdav_filenames(
     target: &ipa_webtool_services::webdav::WebDAVTarget,
-) -> HashSet<String> {
+) -> Option<(DateTime<Utc>, HashSet<String>)> {
     let dir_key = target.display_dir_url();
     {
         let cache = WEBDAV_REMOTE_FILES_CACHE.read().await;
-        if let Some((cached_at, cached_dir, files)) = cache.as_ref() {
+        if let Some((cached_at, listed_at, cached_dir, files)) = cache.as_ref() {
             if cached_dir == &dir_key
                 && cached_at.elapsed().as_secs() < WEBDAV_REMOTE_FILES_CACHE_TTL_SECS
             {
-                return files.clone();
+                return Some((*listed_at, files.clone()));
             }
         }
     }
 
+    let fetched_at = Utc::now();
     match ipa_webtool_services::webdav::list_directory_quick(target).await {
         Ok(entries) => {
             let files: HashSet<String> = entries
@@ -426,12 +491,12 @@ async fn fetch_cached_webdav_filenames(
                 .map(|entry| entry.name)
                 .collect();
             let mut cache = WEBDAV_REMOTE_FILES_CACHE.write().await;
-            *cache = Some((Instant::now(), dir_key, files.clone()));
-            files
+            *cache = Some((Instant::now(), fetched_at, dir_key, files.clone()));
+            Some((fetched_at, files))
         }
         Err(e) => {
             log::debug!("[webdav] quick directory check skipped: {}", e);
-            HashSet::new()
+            None
         }
     }
 }
@@ -2946,6 +3011,52 @@ mod tests {
         assert_eq!(archive.artist_name.as_deref(), Some("PixelCyber"));
         assert!(archive.delisted);
         assert_eq!(archive.versions.len(), 2);
+    }
+
+    #[test]
+    fn remote_listing_reconciles_deleted_backups_without_invalidating_on_listing_failure() {
+        let target = ipa_webtool_services::webdav::WebDAVTarget {
+            url: "http://192.168.2.12:5244/dav".into(),
+            username: "u".into(),
+            password: "p".into(),
+            remote_path: "/Hubu/Save/IOS/商店app备份".into(),
+        };
+        let remote_url = target.display_file_url("香色闺阁-2.56.1@com.appbox.StandarReader.ipa");
+        let uploaded_at = "2026-12-15T10:00:00Z";
+        let later_listing_at = DateTime::parse_from_rfc3339("2026-12-15T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // When directory listing failed (None), keep persisted marker.
+        assert!(remote_url_confirmed_present(
+            &remote_url,
+            &target,
+            None,
+            Some(uploaded_at),
+            Some("香色闺阁-2.56.1@com.appbox.StandarReader.ipa"),
+        ));
+
+        // When a fresh listing confirms the directory is empty, invalidate stale marker.
+        let empty_listing = (later_listing_at, HashSet::new());
+        assert!(!remote_url_confirmed_present(
+            &remote_url,
+            &target,
+            Some(&empty_listing),
+            Some(uploaded_at),
+            Some("香色闺阁-2.56.1@com.appbox.StandarReader.ipa"),
+        ));
+
+        // When the fresh listing contains the file, marker remains valid.
+        let mut present = HashSet::new();
+        present.insert("香色闺阁-2.56.1@com.appbox.StandarReader.ipa".to_string());
+        let present_listing = (later_listing_at, present);
+        assert!(remote_url_confirmed_present(
+            &remote_url,
+            &target,
+            Some(&present_listing),
+            Some(uploaded_at),
+            Some("香色闺阁-2.56.1@com.appbox.StandarReader.ipa"),
+        ));
     }
 
     #[test]
@@ -6821,9 +6932,9 @@ async fn get_ipa_files(req: HttpRequest, data: web::Data<AppState>) -> impl Resp
             .flatten()
             .and_then(|c| ipa_webtool_services::webdav::target_from_config(&c))
     };
-    let remote_filenames = match webdav_target.as_ref() {
+    let remote_listing = match webdav_target.as_ref() {
         Some(target) => fetch_cached_webdav_filenames(target).await,
-        None => HashSet::new(),
+        None => None,
     };
 
     let db = data.db.clone();
@@ -6835,7 +6946,7 @@ async fn get_ipa_files(req: HttpRequest, data: web::Data<AppState>) -> impl Resp
             &downloads_dir,
             &base_url,
             webdav_target.as_ref(),
-            &remote_filenames,
+            remote_listing.as_ref(),
         )
     })
     .await
@@ -6856,20 +6967,39 @@ fn list_ipa_artifacts(
     downloads_dir: &Path,
     base_url: &str,
     webdav_target: Option<&ipa_webtool_services::webdav::WebDAVTarget>,
-    remote_filenames: &HashSet<String>,
+    remote_listing: Option<&(DateTime<Utc>, HashSet<String>)>,
 ) -> Vec<IpaArtifactView> {
-    let records = {
+    if let (Some(target), Some(listing)) = (webdav_target, remote_listing) {
+        clear_absent_webdav_uploads(target, listing);
+    }
+
+    let mut records = {
         let db = db.lock().unwrap_or_else(|e| e.into_inner());
         normalize_download_record_artifact_paths(&db, downloads_dir);
         sync_download_records_from_filesystem(&db, downloads_dir);
         db.get_all_download_records().unwrap_or_default()
     };
 
+    let mut stale_webdav_record_ids: Vec<i64> = Vec::new();
     let mut version_backup_by_key: HashMap<(String, String), (String, String)> = HashMap::new();
     if let Some(target) = webdav_target {
-        for record in &records {
-            if let Some(remote_url) = record.webdav_remote_url.as_deref() {
-                if !remote_url_matches_target(remote_url, target) {
+        for record in &mut records {
+            if let Some(remote_url) = record.webdav_remote_url.clone() {
+                if !remote_url_matches_target(&remote_url, target) {
+                    continue;
+                }
+                if !remote_url_confirmed_present(
+                    &remote_url,
+                    target,
+                    remote_listing,
+                    record.webdav_uploaded_at.as_deref(),
+                    None,
+                ) {
+                    if let Some(id) = record.id {
+                        stale_webdav_record_ids.push(id);
+                    }
+                    record.webdav_remote_url = None;
+                    record.webdav_uploaded_at = None;
                     continue;
                 }
                 let updated_at = record
@@ -6881,10 +7011,16 @@ fn list_ipa_artifacts(
                     if let Some(ver) = record.version.as_deref().filter(|v| !v.trim().is_empty()) {
                         version_backup_by_key
                             .entry((record.app_id.clone(), ver.to_string()))
-                            .or_insert_with(|| (remote_url.to_string(), updated_at));
+                            .or_insert_with(|| (remote_url, updated_at));
                     }
                 }
             }
+        }
+    }
+    if !stale_webdav_record_ids.is_empty() {
+        let db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
+        for record_id in stale_webdav_record_ids {
+            let _ = db_guard.clear_download_record_webdav_uploaded_by_id(record_id);
         }
     }
 
@@ -6985,7 +7121,13 @@ fn list_ipa_artifacts(
                         return true;
                     }
                     match (webdav_target, state.remote_url.as_deref()) {
-                        (Some(target), Some(url)) => remote_url_matches_target(url, target),
+                        (Some(target), Some(url)) => remote_url_confirmed_present(
+                            url,
+                            target,
+                            remote_listing,
+                            Some(state.updated_at.as_str()),
+                            Some(&artifact.file_name),
+                        ),
                         _ => false,
                     }
                 })
@@ -6995,7 +7137,15 @@ fn list_ipa_artifacts(
                     if let Some(remote_url) = record
                         .as_ref()
                         .and_then(|r| r.webdav_remote_url.as_deref())
-                        .filter(|url| remote_url_matches_target(url, target))
+                        .filter(|url| {
+                            remote_url_confirmed_present(
+                                url,
+                                target,
+                                remote_listing,
+                                record.as_ref().and_then(|r| r.webdav_uploaded_at.as_deref()),
+                                Some(&artifact.file_name),
+                            )
+                        })
                     {
                         let updated_at = record
                             .as_ref()
@@ -7029,20 +7179,22 @@ fn list_ipa_artifacts(
                             });
                         }
                     }
-                    if remote_filenames.contains(&artifact.file_name) {
-                        return Some(WebDAVUploadStatus {
-                            status: "completed".to_string(),
-                            uploaded_bytes: artifact.file_size,
-                            total_bytes: artifact.file_size,
-                            progress: 100,
-                            remote_url: Some(target.display_file_url(&artifact.file_name)),
-                            error: None,
-                            skipped: false,
-                            updated_at: artifact
-                                .modified_at
-                                .map(|dt| dt.to_rfc3339())
-                                .unwrap_or_else(|| Utc::now().to_rfc3339()),
-                        });
+                    if let Some((_, files)) = remote_listing {
+                        if files.contains(&artifact.file_name) {
+                            return Some(WebDAVUploadStatus {
+                                status: "completed".to_string(),
+                                uploaded_bytes: artifact.file_size,
+                                total_bytes: artifact.file_size,
+                                progress: 100,
+                                remote_url: Some(target.display_file_url(&artifact.file_name)),
+                                error: None,
+                                skipped: false,
+                                updated_at: artifact
+                                    .modified_at
+                                    .map(|dt| dt.to_rfc3339())
+                                    .unwrap_or_else(|| Utc::now().to_rfc3339()),
+                            });
+                        }
                     }
                     None
                 });
@@ -8562,17 +8714,17 @@ async fn save_webdav_config(
         Err(response) => return response,
     };
 
-    match data
-        .db
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .upsert_webdav_config(
+    let upsert_result = {
+        let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
+        db.upsert_webdav_config(
             req.enabled,
             req.url.trim(),
             req.username.trim(),
             &password,
             req.remote_path.trim(),
-        ) {
+        )
+    };
+    match upsert_result {
         Ok(_) => {
             let new_target = ipa_webtool_services::webdav::target_from_config(
                 &ipa_webtool_services::WebDAVConfig {
@@ -8600,12 +8752,11 @@ async fn delete_webdav_config(
     _admin: AuthenticatedAdmin,
     data: web::Data<AppState>,
 ) -> impl Responder {
-    match data
-        .db
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .delete_webdav_config()
-    {
+    let delete_result = {
+        let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
+        db.delete_webdav_config()
+    };
+    match delete_result {
         Ok(_) => {
             clear_mismatched_webdav_uploads(None);
             invalidate_webdav_remote_cache().await;

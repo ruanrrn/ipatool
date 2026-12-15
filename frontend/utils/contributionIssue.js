@@ -170,7 +170,12 @@ const buildSlimBodyForUrl = (payload, slug, title, hasDownloadableIcon, maxUrlLe
     return { slim, text, url }
   }
 
-  let lo = 1
+  const minCount = Math.max(1, essential.length)
+  if (makeCandidate(minCount).url.length > maxUrlLength) {
+    return null
+  }
+
+  let lo = minCount
   let hi = ordered.length
   let best = null
   while (lo <= hi) {

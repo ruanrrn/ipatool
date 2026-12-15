@@ -232,49 +232,139 @@ fn remote_size_matches_local(remote_size: Option<u64>, local_size: u64) -> bool 
     }
 }
 
-/// 解析单文件 PROPFIND Depth:0 响应，返回 `(is_collection, getcontentlength)`。
-fn parse_propfind_single_file(xml: &str) -> (bool, Option<u64>) {
+fn propfind_status_is_success(status_text: &str) -> bool {
+    let trimmed = status_text.trim();
+    match trimmed.split_whitespace().nth(1) {
+        Some(code) => {
+            code.len() == 3 && code.starts_with('2') && code.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// 解析单文件 PROPFIND Depth:0 响应，返回 `Ok(Some((is_collection, getcontentlength)))`。
+/// 若 XML 损坏、为空、或不含任何 2xx `<propstat>` 状态，则返回 `Err` 或 `Ok(None)`，避免误判已存在。
+fn parse_propfind_single_file(xml: &str) -> Result<Option<(bool, Option<u64>)>, WebDAVError> {
     use quick_xml::events::Event;
     use quick_xml::Reader;
+
+    if xml.trim().is_empty() {
+        return Ok(None);
+    }
 
     let mut reader = Reader::from_str(xml);
     reader.trim_text(true);
 
     let mut buf = Vec::new();
-    let mut is_collection = false;
+    let mut depth: usize = 0;
+    let mut in_response = false;
+    let mut in_propstat = false;
+    let mut in_prop = false;
     let mut in_content_length = false;
+    let mut in_status = false;
+
+    let mut propstat_is_collection = false;
+    let mut propstat_content_length: Option<u64> = None;
+    let mut propstat_status_ok = false;
+
+    let mut found_ok_propstat = false;
+    let mut is_collection = false;
     let mut content_length: Option<u64> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+            Ok(Event::Start(ref e)) => {
+                depth += 1;
                 match e.name().local_name().as_ref() {
-                    b"collection" => is_collection = true,
-                    b"getcontentlength" => in_content_length = true,
+                    b"response" => in_response = true,
+                    b"propstat" if in_response => {
+                        in_propstat = true;
+                        propstat_is_collection = false;
+                        propstat_content_length = None;
+                        propstat_status_ok = false;
+                    }
+                    b"prop" if in_propstat => in_prop = true,
+                    b"collection" if in_prop => propstat_is_collection = true,
+                    b"getcontentlength" if in_prop => in_content_length = true,
+                    b"status" if in_propstat => in_status = true,
                     _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if in_prop && e.name().local_name().as_ref() == b"collection" {
+                    propstat_is_collection = true;
                 }
             }
             Ok(Event::Text(ref e)) => {
                 if in_content_length {
                     if let Ok(text) = e.unescape() {
                         if let Ok(parsed) = text.trim().parse::<u64>() {
-                            content_length = Some(parsed);
+                            propstat_content_length = Some(parsed);
+                        }
+                    }
+                } else if in_status {
+                    if let Ok(text) = e.unescape() {
+                        if propfind_status_is_success(&text) {
+                            propstat_status_ok = true;
                         }
                     }
                 }
             }
             Ok(Event::End(ref e)) => {
-                if e.name().local_name().as_ref() == b"getcontentlength" {
-                    in_content_length = false;
+                depth = match depth.checked_sub(1) {
+                    Some(next) => next,
+                    None => {
+                        return Err(WebDAVError("PROPFIND 响应 XML 标签不匹配".to_string()));
+                    }
+                };
+                match e.name().local_name().as_ref() {
+                    b"getcontentlength" => in_content_length = false,
+                    b"status" => in_status = false,
+                    b"prop" => in_prop = false,
+                    b"propstat" => {
+                        if propstat_status_ok {
+                            found_ok_propstat = true;
+                            if propstat_is_collection {
+                                is_collection = true;
+                            }
+                            if propstat_content_length.is_some() {
+                                content_length = propstat_content_length;
+                            }
+                        }
+                        in_propstat = false;
+                        in_prop = false;
+                        in_content_length = false;
+                        in_status = false;
+                    }
+                    b"response" => {
+                        in_response = false;
+                        in_propstat = false;
+                        in_prop = false;
+                        in_content_length = false;
+                        in_status = false;
+                    }
+                    _ => {}
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => {
+                if depth != 0 {
+                    return Err(WebDAVError("PROPFIND 响应 XML 未闭合".to_string()));
+                }
+                break;
+            }
+            Err(e) => {
+                return Err(WebDAVError(format!("解析 PROPFIND 响应失败: {}", e)));
+            }
             _ => {}
         }
         buf.clear();
     }
 
-    (is_collection, content_length)
+    if found_ok_propstat {
+        Ok(Some((is_collection, content_length)))
+    } else {
+        Ok(None)
+    }
 }
 
 /// 快速探测 WebDAV 远端是否已存在同版本文件。
@@ -345,10 +435,14 @@ pub async fn check_remote_file_exists(
             return Err(WebDAVError("认证失败：用户名或密码错误".to_string()));
         }
         if status == 207 || status == 200 {
-            let xml = resp.text().await.unwrap_or_default();
-            let (is_collection, remote_size) = parse_propfind_single_file(&xml);
-            if !is_collection && remote_size_matches_local(remote_size, local_size) {
-                return Ok(Some(display_url));
+            let xml = match resp.text().await {
+                Ok(body) => body,
+                Err(_) => return Ok(None),
+            };
+            if let Ok(Some((is_collection, remote_size))) = parse_propfind_single_file(&xml) {
+                if !is_collection && remote_size_matches_local(remote_size, local_size) {
+                    return Ok(Some(display_url));
+                }
             }
         }
     }
@@ -537,6 +631,14 @@ pub async fn list_directory_with_timeout(
     target: &WebDAVTarget,
     timeout: Duration,
 ) -> Result<Vec<DirEntry>, WebDAVError> {
+    list_directory_inner(target, timeout, false).await
+}
+
+async fn list_directory_inner(
+    target: &WebDAVTarget,
+    timeout: Duration,
+    empty_on_404: bool,
+) -> Result<Vec<DirEntry>, WebDAVError> {
     let dir_url = target.dir_url();
 
     let resp = target
@@ -555,6 +657,9 @@ pub async fn list_directory_with_timeout(
         .map_err(|e| WebDAVError(format!("PROPFIND 请求失败: {}", e)))?;
 
     let status = resp.status().as_u16();
+    if status == 404 && empty_on_404 {
+        return Ok(Vec::new());
+    }
     if status != 207 && status != 200 {
         let body = resp.text().await.unwrap_or_default();
         return Err(WebDAVError(format!(
@@ -572,9 +677,9 @@ pub async fn list_directory_with_timeout(
     parse_propfind_response(&body, &dir_url)
 }
 
-/// 快速列出 WebDAV 目录内容（短超时 5s，避免慢网阻塞本地库列表）。
+/// 快速列出 WebDAV 目录内容（短超时 5s，避免慢网阻塞本地库列表；404 视为目录为空）。
 pub async fn list_directory_quick(target: &WebDAVTarget) -> Result<Vec<DirEntry>, WebDAVError> {
-    list_directory_with_timeout(target, QUICK_LIST_TIMEOUT).await
+    list_directory_inner(target, QUICK_LIST_TIMEOUT, true).await
 }
 
 /// 列出 WebDAV 目录内容。
@@ -913,6 +1018,44 @@ mod tests {
             format!("http://{}/iSH-1.3.2@app.ish.iSH.ipa", address)
         );
         assert_eq!(put_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn parse_propfind_single_file_rejects_empty_malformed_and_error_only_responses() {
+        assert_eq!(parse_propfind_single_file("").unwrap(), None);
+        assert!(parse_propfind_single_file("<d:multistatus><broken").is_err());
+        assert!(parse_propfind_single_file("<d:multistatus></wrong>").is_err());
+
+        let not_found_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/dav/test.ipa</d:href>
+    <d:propstat>
+      <d:prop><d:getcontentlength/></d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        assert_eq!(parse_propfind_single_file(not_found_xml).unwrap(), None);
+
+        let mixed_ok_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/dav/test.ipa</d:href>
+    <d:propstat>
+      <d:prop><d:getcontentlength>4096</d:getcontentlength><d:resourcetype/></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+    <d:propstat>
+      <d:prop><d:displayname/></d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        assert_eq!(
+            parse_propfind_single_file(mixed_ok_xml).unwrap(),
+            Some((false, Some(4096)))
+        );
     }
 
     #[tokio::test]

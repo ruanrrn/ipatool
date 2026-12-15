@@ -1649,6 +1649,17 @@ impl Database {
         Ok(())
     }
 
+    pub fn clear_download_record_webdav_uploaded_by_id(&self, id: i64) -> Result<()> {
+        let conn = self.connection.lock().unwrap();
+        conn.execute(
+            "UPDATE download_records
+             SET webdav_remote_url = NULL, webdav_uploaded_at = NULL
+             WHERE id = ?",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_download_records_delisted_by_app_id(
         &self,
         app_id: &str,
