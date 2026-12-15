@@ -1,5 +1,4 @@
 export const DEFAULT_COMMUNITY_REPO = 'ruanrrn/ipa-archive'
-export const DEFAULT_ISSUE_TEMPLATE = 'delisted-app.yml'
 export const DEFAULT_MAX_ISSUE_URL_LEN = 6200
 const MAX_VERSIONS_PER_SUBMISSION = 200
 
@@ -121,17 +120,25 @@ export const buildContributionPayload = ({ app, notesText, iconUrl } = {}) => {
   return payload
 }
 
-export const formatContributionJson = (payload, { compact = false } = {}) =>
-  compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)
+export const formatContributionIssueBody = (
+  payload,
+  { compact = false, hasDownloadableIcon = false } = {}
+) => {
+  const jsonText = compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)
+  const lines = ['```json', jsonText, '```']
+  if (hasDownloadableIcon && !payload?.icon_url) {
+    lines.push('', '<!-- 可在 ipatool 点击「下载 PNG」后直接拖入此处附带应用图标 -->')
+  }
+  return lines.join('\n')
+}
 
-const buildIssueFormUrl = (repoSlug, title, payloadText, template = DEFAULT_ISSUE_TEMPLATE) => {
+const buildIssueUrl = (repoSlug, title, bodyText) => {
   const pairs = [
-    ['template', template],
     ['labels', 'contribution'],
     ['title', title]
   ]
-  if (payloadText) {
-    pairs.push(['payload', payloadText])
+  if (bodyText) {
+    pairs.push(['body', bodyText])
   }
   const query = pairs
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
@@ -142,22 +149,24 @@ const buildIssueFormUrl = (repoSlug, title, payloadText, template = DEFAULT_ISSU
 const isEssentialVersion = (ver) =>
   Boolean(ver && (ver.source === 'local' || ver.size_bytes || ver.description))
 
-const buildSlimPayloadForUrl = (payload, slug, title, maxUrlLength) => {
+const buildSlimBodyForUrl = (payload, slug, title, hasDownloadableIcon, maxUrlLength) => {
   const allVersions = Array.isArray(payload.versions) ? payload.versions : []
   const essential = allVersions.filter(isEssentialVersion)
   const supplemental = allVersions.filter((v) => !isEssentialVersion(v))
   const ordered = [...essential, ...supplemental]
   if (ordered.length === 0) return null
 
-  // Binary search largest prefix of `ordered` that fits comfortably under maxUrlLength
   const makeCandidate = (count) => {
     const slim = {
       ...payload,
       versions: ordered.slice(0, count),
       auto_enrich_versions: true
     }
-    const text = formatContributionJson(slim, { compact: true })
-    const url = buildIssueFormUrl(slug, title, text)
+    const text = formatContributionIssueBody(slim, {
+      compact: true,
+      hasDownloadableIcon
+    })
+    const url = buildIssueUrl(slug, title, text)
     return { slim, text, url }
   }
 
@@ -183,23 +192,27 @@ export const buildContributionIssueSubmission = ({
   app = {},
   notesText,
   iconUrl = '',
+  hasDownloadableIcon = false,
   maxUrlLength = DEFAULT_MAX_ISSUE_URL_LEN
 } = {}) => {
   const slug = cleanString(repoSlug) || DEFAULT_COMMUNITY_REPO
   const payload = buildContributionPayload({ app, notesText, iconUrl })
   const title = cleanString(issueTitle) || `[Contribution] ${payload.name || payload.id} (${payload.id})`
 
-  const fullBody = formatContributionJson(payload, { compact: false })
+  const fullBody = formatContributionIssueBody(payload, {
+    compact: false,
+    hasDownloadableIcon
+  })
 
-  // Tier 1: Pretty JSON directly pre-filled into GitHub Issue Form `id: payload`
-  const prettyUrl = buildIssueFormUrl(slug, title, fullBody)
+  // Tier 1: Pretty JSON fenced block directly pre-filled into standard GitHub Issue body
+  const prettyUrl = buildIssueUrl(slug, title, fullBody)
   if (prettyUrl.length <= maxUrlLength) {
     return {
       repoSlug: slug,
       title,
       payload,
       fullBody,
-      urlPayload: fullBody,
+      urlBody: fullBody,
       url: prettyUrl,
       slimmed: false,
       truncated: false,
@@ -208,15 +221,18 @@ export const buildContributionIssueSubmission = ({
   }
 
   // Tier 2: Compact JSON (100% of versions, zero loss)
-  const compactBody = formatContributionJson(payload, { compact: true })
-  const compactUrl = buildIssueFormUrl(slug, title, compactBody)
+  const compactBody = formatContributionIssueBody(payload, {
+    compact: true,
+    hasDownloadableIcon
+  })
+  const compactUrl = buildIssueUrl(slug, title, compactBody)
   if (compactUrl.length <= maxUrlLength) {
     return {
       repoSlug: slug,
       title,
       payload,
       fullBody,
-      urlPayload: compactBody,
+      urlBody: compactBody,
       url: compactUrl,
       slimmed: false,
       truncated: false,
@@ -226,14 +242,14 @@ export const buildContributionIssueSubmission = ({
 
   // Tier 3: Keep all local/annotated versions + latest versions fitting URL cap,
   // and signal ipa-archive GitHub Actions bot to auto-enrich remaining public versions!
-  const slimmed = buildSlimPayloadForUrl(payload, slug, title, maxUrlLength)
+  const slimmed = buildSlimBodyForUrl(payload, slug, title, hasDownloadableIcon, maxUrlLength)
   if (slimmed) {
     return {
       repoSlug: slug,
       title,
       payload: slimmed.slim,
       fullBody,
-      urlPayload: slimmed.text,
+      urlBody: slimmed.text,
       url: slimmed.url,
       slimmed: true,
       truncated: false,
@@ -241,14 +257,13 @@ export const buildContributionIssueSubmission = ({
     }
   }
 
-  // Extreme fallback (e.g. artificially tiny maxUrlLength in tests): open pre-titled form + clipboard
-  const fallbackUrl = buildIssueFormUrl(slug, title, '')
+  const fallbackUrl = buildIssueUrl(slug, title, '')
   return {
     repoSlug: slug,
     title,
     payload,
     fullBody,
-    urlPayload: '',
+    urlBody: '',
     url: fallbackUrl,
     slimmed: false,
     truncated: true,

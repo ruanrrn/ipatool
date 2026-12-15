@@ -151,7 +151,8 @@ export const useArchivePublish = ({ githubTokenConfigured, remoteDelistedIds }) 
       issueTitle: publishDialog.issueTitle,
       app: publishDialog.rawApp || { id: publishDialog.appId, name: publishDialog.appName },
       notesText: publishDialog.notes,
-      iconUrl: publishDialog.iconUrl
+      iconUrl: publishDialog.iconUrl,
+      hasDownloadableIcon: publishDialog.hasDownloadableIcon
     })
 
   const openGithubIssue = async () => {

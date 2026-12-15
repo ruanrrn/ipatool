@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   DEFAULT_COMMUNITY_REPO,
-  DEFAULT_ISSUE_TEMPLATE,
   buildContributionIssueSubmission,
   buildContributionPayload
 } from '../utils/contributionIssue.js'
@@ -58,7 +57,7 @@ test('buildContributionPayload strips secrets, placeholder artist_name, merges n
   assert.equal('cookie' in payload.versions[0], false)
 })
 
-test('buildContributionIssueSubmission targets Issue Form template and pre-fills title + payload JSON', () => {
+test('buildContributionIssueSubmission produces direct GitHub Issue URL with pre-filled title + fenced JSON body', () => {
   const result = buildContributionIssueSubmission({
     repoSlug: DEFAULT_COMMUNITY_REPO,
     issueTitle: '[Contribution] 爱阅书香 (1137819437)',
@@ -69,7 +68,8 @@ test('buildContributionIssueSubmission targets Issue Form template and pre-fills
       countries: ['CN'],
       versions: [{ version_id: '842312345', version: '6.8.5', source: 'local' }]
     },
-    notesText: '经典阅读器'
+    notesText: '经典阅读器',
+    hasDownloadableIcon: true
   })
 
   assert.equal(result.truncated, false)
@@ -78,20 +78,22 @@ test('buildContributionIssueSubmission targets Issue Form template and pre-fills
   const parsedUrl = new URL(result.url)
   assert.equal(parsedUrl.origin, 'https://github.com')
   assert.equal(parsedUrl.pathname, '/ruanrrn/ipa-archive/issues/new')
-  assert.equal(parsedUrl.searchParams.get('template'), DEFAULT_ISSUE_TEMPLATE)
+  assert.equal(parsedUrl.searchParams.get('template'), null)
   assert.equal(parsedUrl.searchParams.get('labels'), 'contribution')
   assert.equal(parsedUrl.searchParams.get('title'), '[Contribution] 爱阅书香 (1137819437)')
-  assert.equal(parsedUrl.searchParams.get('body'), null)
 
-  const prefilled = parsedUrl.searchParams.get('payload') || ''
-  const embedded = JSON.parse(prefilled)
+  const body = parsedUrl.searchParams.get('body') || ''
+  assert.match(body, /```json\n\{[\s\S]*\}\n```/)
+  assert.match(body, /下载 PNG/)
+  const match = body.match(/```json\n([\s\S]*?)\n```/)
+  const embedded = JSON.parse(match[1])
   assert.equal(embedded.id, '1137819437')
   assert.equal(embedded.name, '爱阅书香')
   assert.deepEqual(embedded.notes, ['经典阅读器'])
   assert.equal(embedded.versions.length, 1)
 })
 
-test('buildContributionIssueSubmission uses compact JSON then auto-enrich slimmed payload without dropping local versions', () => {
+test('buildContributionIssueSubmission uses compact JSON then auto-enrich slimmed body without dropping local versions', () => {
   const localVersion = {
     version_id: '846781054',
     version: '6.8.5',
@@ -131,8 +133,11 @@ test('buildContributionIssueSubmission uses compact JSON then auto-enrich slimme
   assert.equal(hugeResult.truncated, false)
   assert.ok(hugeResult.url.length <= 6200)
   const parsed = new URL(hugeResult.url)
-  assert.equal(parsed.searchParams.get('template'), DEFAULT_ISSUE_TEMPLATE)
-  const slimObj = JSON.parse(parsed.searchParams.get('payload') || '{}')
+  assert.equal(parsed.searchParams.get('template'), null)
+  const body = parsed.searchParams.get('body') || ''
+  const match = body.match(/```json\n([\s\S]*?)\n```/)
+  assert.ok(match)
+  const slimObj = JSON.parse(match[1])
   assert.equal(slimObj.auto_enrich_versions, true)
   assert.equal(slimObj.versions[0].version, '6.8.5')
   assert.equal(slimObj.versions[0].source, 'local')
@@ -140,6 +145,7 @@ test('buildContributionIssueSubmission uses compact JSON then auto-enrich slimme
   assert.ok(slimObj.versions.length > 1 && slimObj.versions.length < 121)
 
   // Full body for manual copy still preserves ALL 121 versions
-  const fullObj = JSON.parse(hugeResult.fullBody)
+  const fullMatch = hugeResult.fullBody.match(/```json\n([\s\S]*?)\n```/)
+  const fullObj = JSON.parse(fullMatch[1])
   assert.equal(fullObj.versions.length, 121)
 })
