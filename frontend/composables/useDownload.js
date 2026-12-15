@@ -385,6 +385,12 @@ export function useDownload(options = {}) {
 
     try {
       const resolvedVersionLabel = String(versionLabel || selectedApp.value?.version || '')
+      const rawTrackName = String(selectedApp.value?.trackName || '').trim()
+      const cleanAppName = rawTrackName && !/^app id[:\s]/i.test(rawTrackName) ? rawTrackName : undefined
+      const rawBundleId = String(selectedApp.value?.bundleId || '').trim()
+      const cleanBundleId = rawBundleId && rawBundleId.toLowerCase() !== 'unknown.bundle' ? rawBundleId : undefined
+      const rawArtistName = String(selectedApp.value?.artistName || '').trim()
+      const cleanArtistName = rawArtistName && rawArtistName !== '未知开发者' ? rawArtistName : undefined
       const { data } = await apiFetch(`${API_BASE}/start-download-direct`, {
         method: 'POST',
         headers: {
@@ -395,11 +401,12 @@ export function useDownload(options = {}) {
           appid: appId,
           appVerId: appVerId ? String(appVerId) : undefined,
           autoPurchase: !!autoPurchase,
-          appName: selectedApp.value?.trackName || undefined,
-          bundleId: selectedApp.value?.bundleId || undefined,
+          appName: cleanAppName,
+          bundleId: cleanBundleId,
           appVersion: resolvedVersionLabel || undefined,
           artworkUrl: selectedApp.value?.artworkUrl100 || selectedApp.value?.artworkUrl60 || undefined,
-          artistName: selectedApp.value?.artistName || undefined
+          artistName: cleanArtistName,
+          delisted: (selectedApp.value?.isDelisted || selectedApp.value?.delisted) ? true : undefined
         })
       })
 

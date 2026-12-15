@@ -28,7 +28,7 @@
     >
       <div class="vs-header">
         <img
-          v-if="!app.isDirectAppId && (app.artworkUrl100 || app.artworkUrl60)"
+          v-if="app.artworkUrl100 || app.artworkUrl60"
           :src="app.artworkUrl100 || app.artworkUrl60"
           :alt="app.trackName"
           class="vs-icon"
@@ -48,7 +48,7 @@
             {{ app.trackName }}
           </h3>
           <button
-            v-if="app.bundleId"
+            v-if="app.bundleId && app.bundleId !== 'unknown.bundle'"
             type="button"
             class="vs-bundle font-mono"
             title="点击复制 Bundle ID"
@@ -60,9 +60,13 @@
             v-else
             class="vs-artist"
           >
-            {{ app.artistName || `App ID: ${appid}` }}
+            {{ (app.artistName && app.artistName !== '未知开发者') ? app.artistName : `App ID: ${appid}` }}
           </p>
           <div class="vs-badges">
+            <span
+              v-if="app.isDelisted || app.delisted"
+              class="vs-pill vs-pill--delisted"
+            >已下架</span>
             <span
               v-if="accountRegionLabel"
               class="vs-pill"
@@ -75,6 +79,15 @@
               @click="filterStarOnly = !filterStarOnly"
             >
               ★ 已收藏 {{ archivedVersionCount }} 个版本
+            </button>
+            <button
+              v-if="canContribute"
+              type="button"
+              class="vs-pill vs-pill--btn vs-pill--contribute"
+              :disabled="contributing"
+              @click="emit('contribute', app)"
+            >
+              {{ contributing ? '准备中…' : '贡献到社区' }}
             </button>
           </div>
         </div>
@@ -191,7 +204,7 @@
 
             <div class="vs-header">
               <img
-                v-if="!app.isDirectAppId && (app.artworkUrl100 || app.artworkUrl60)"
+                v-if="app.artworkUrl100 || app.artworkUrl60"
                 :src="app.artworkUrl100 || app.artworkUrl60"
                 :alt="app.trackName"
                 class="vs-icon"
@@ -211,7 +224,7 @@
                   {{ app.trackName }}
                 </h3>
                 <button
-                  v-if="app.bundleId"
+                  v-if="app.bundleId && app.bundleId !== 'unknown.bundle'"
                   type="button"
                   class="vs-bundle font-mono"
                   @click="copyBundleId"
@@ -222,9 +235,13 @@
                   v-else
                   class="vs-artist"
                 >
-                  {{ app.artistName || `App ID: ${appid}` }}
+                  {{ (app.artistName && app.artistName !== '未知开发者') ? app.artistName : `App ID: ${appid}` }}
                 </p>
                 <div class="vs-badges">
+                  <span
+                    v-if="app.isDelisted || app.delisted"
+                    class="vs-pill vs-pill--delisted"
+                  >已下架</span>
                   <span
                     v-if="accountRegionLabel"
                     class="vs-pill"
@@ -237,6 +254,15 @@
                     @click="filterStarOnly = !filterStarOnly"
                   >
                     ★ 已收藏 {{ archivedVersionCount }} 个版本
+                  </button>
+                  <button
+                    v-if="canContribute"
+                    type="button"
+                    class="vs-pill vs-pill--btn vs-pill--contribute"
+                    :disabled="contributing"
+                    @click="emit('contribute', app)"
+                  >
+                    {{ contributing ? '准备中…' : '贡献到社区' }}
                   </button>
                 </div>
               </div>
@@ -377,7 +403,9 @@ const props = defineProps({
   isCurrentVersionDownloaded: { type: Boolean, default: false },
   favoritedVersionIds: { type: Object, default: () => new Set() },
   versionNotesMap: { type: Object, default: () => ({}) },
-  downloadedVersionIds: { type: Object, default: () => new Set() }
+  downloadedVersionIds: { type: Object, default: () => new Set() },
+  canContribute: { type: Boolean, default: false },
+  contributing: { type: Boolean, default: false }
 })
 
 const emit = defineEmits([
@@ -392,7 +420,8 @@ const emit = defineEmits([
   'install',
   'favorite-version',
   'save-note',
-  'unfavorite-version'
+  'unfavorite-version',
+  'contribute'
 ])
 
 const filterStarOnly = ref(false)
@@ -605,6 +634,21 @@ async function copyBundleId() {
 .vs-pill--btn.is-active {
   background: var(--accent-tint);
   color: var(--accent-ink);
+}
+
+.vs-pill--delisted {
+  background: var(--warning-tint);
+  color: var(--warning-ink);
+}
+
+.vs-pill--contribute {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+}
+
+.vs-pill--contribute:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .vs-close {

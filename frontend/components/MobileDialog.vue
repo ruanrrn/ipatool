@@ -160,11 +160,11 @@ onBeforeUnmount(() => {
 
 .mobile-dialog__panel {
   width: 100%;
-  max-width: 320px;
+  max-width: min(420px, calc(100vw - 32px));
   border: none;
   box-shadow: var(--shadow-dialog);
 
-  background: var(--color-surface);
+  background: var(--bg-elevated, var(--color-surface));
   overflow: hidden;
 }
 

@@ -190,6 +190,7 @@ const createFavoriteVersionItem = (app, version) => ({
   bundle_id: app.bundle_id,
   artist_name: app.artist_name,
   region_label: app.region_label,
+  delisted: Boolean(app.delisted),
   version_id: version.version_id || '',
   version: version.version || '',
   description: version.description || '',

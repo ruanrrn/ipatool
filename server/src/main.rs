@@ -6,7 +6,7 @@ use actix_web::{
     body::{EitherBody, MessageBody},
     dev::{ServiceRequest, ServiceResponse},
     error::{ErrorInternalServerError, ErrorNotFound, ErrorUnauthorized},
-    http::header::{ContentDisposition, DispositionParam, DispositionType},
+    http::header::{Charset, ContentDisposition, DispositionParam, DispositionType, ExtendedValue},
     middleware::{from_fn, Next},
     web, App, Error, FromRequest, HttpRequest, HttpResponse, HttpServer, Responder,
 };
@@ -30,7 +30,7 @@ use ipa_webtool_services::models::{
 use ipa_webtool_services::DownloadRecord;
 use ipa_webtool_services::{
     canonical_ipa_filename, download_ipa_with_account, generate_plist, get_license_error_message,
-    inspect_ipa_path, read_bundle_identifier_from_ipa, sanitize_ipa_filename, AccountStore,
+    inspect_ipa_path, read_bundle_identifier_from_ipa, AccountStore,
     BatchItem, Database, DownloadManager, DownloadParams, InstallQuery, IpaInspection, JobEndEvent,
     JobEvent, JobHandle, JobLogEvent, JobProgressEvent, JobProgressPayload, JobState, JobStore,
     NewSubscription,
@@ -347,14 +347,111 @@ static LOCAL_DELISTED_CANDIDATES_CACHE: std::sync::LazyLock<LocalDelistedCandida
     std::sync::LazyLock::new(|| RwLock::new(None));
 static WEBDAV_UPLOADS: std::sync::LazyLock<std::sync::RwLock<HashMap<String, WebDAVUploadStatus>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+type WebDAVRemoteFilesCache = RwLock<Option<(Instant, String, HashSet<String>)>>;
+static WEBDAV_REMOTE_FILES_CACHE: std::sync::LazyLock<WebDAVRemoteFilesCache> =
+    std::sync::LazyLock::new(|| RwLock::new(None));
 
 const PURCHASE_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const COMMUNITY_ARCHIVE_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const STORE_STATUS_CACHE_TTL_SECS: u64 = 3600; // 1 hour
 const LOCAL_DELISTED_CANDIDATES_CACHE_TTL_SECS: u64 = 60; // 1 minute
+const WEBDAV_REMOTE_FILES_CACHE_TTL_SECS: u64 = 30; // 30 seconds
 const STORE_STATUS_CHECK_CONCURRENCY: usize = 8;
 const PURCHASE_STATUS_CHECK_CONCURRENCY: usize = 4;
 const WEBDAV_UPLOADS_MAX_ENTRIES: usize = 200;
+
+async fn invalidate_local_delisted_candidates_cache() {
+    let mut cache = LOCAL_DELISTED_CANDIDATES_CACHE.write().await;
+    *cache = None;
+}
+
+async fn invalidate_webdav_remote_cache() {
+    let mut cache = WEBDAV_REMOTE_FILES_CACHE.write().await;
+    *cache = None;
+}
+
+fn remote_url_matches_target(
+    remote_url: &str,
+    target: &ipa_webtool_services::webdav::WebDAVTarget,
+) -> bool {
+    let dir = target.display_dir_url();
+    let dir_trimmed = dir.trim_end_matches('/');
+    let url_trimmed = remote_url.trim();
+    if dir_trimmed.is_empty() || url_trimmed.is_empty() {
+        return false;
+    }
+    url_trimmed
+        .strip_prefix(dir_trimmed)
+        .is_some_and(|rest| rest.starts_with('/') && !rest[1..].is_empty() && !rest[1..].contains('/'))
+}
+
+fn clear_mismatched_webdav_uploads(target: Option<&ipa_webtool_services::webdav::WebDAVTarget>) {
+    let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, state| {
+        if state.status == "uploading" {
+            return true;
+        }
+        match (target, state.remote_url.as_deref()) {
+            (Some(t), Some(url)) if state.status == "completed" => remote_url_matches_target(url, t),
+            _ => false,
+        }
+    });
+}
+
+async fn fetch_cached_webdav_filenames(
+    target: &ipa_webtool_services::webdav::WebDAVTarget,
+) -> HashSet<String> {
+    let dir_key = target.display_dir_url();
+    {
+        let cache = WEBDAV_REMOTE_FILES_CACHE.read().await;
+        if let Some((cached_at, cached_dir, files)) = cache.as_ref() {
+            if cached_dir == &dir_key
+                && cached_at.elapsed().as_secs() < WEBDAV_REMOTE_FILES_CACHE_TTL_SECS
+            {
+                return files.clone();
+            }
+        }
+    }
+
+    match ipa_webtool_services::webdav::list_directory_quick(target).await {
+        Ok(entries) => {
+            let files: HashSet<String> = entries
+                .into_iter()
+                .filter(|entry| !entry.is_dir)
+                .map(|entry| entry.name)
+                .collect();
+            let mut cache = WEBDAV_REMOTE_FILES_CACHE.write().await;
+            *cache = Some((Instant::now(), dir_key, files.clone()));
+            files
+        }
+        Err(e) => {
+            log::debug!("[webdav] quick directory check skipped: {}", e);
+            HashSet::new()
+        }
+    }
+}
+
+fn set_webdav_upload_completed(
+    artifact_id: &str,
+    file_size: u64,
+    remote_url: String,
+    skipped: bool,
+) -> WebDAVUploadStatus {
+    let status = WebDAVUploadStatus {
+        status: "completed".to_string(),
+        uploaded_bytes: file_size,
+        total_bytes: file_size,
+        progress: 100,
+        remote_url: Some(remote_url),
+        error: None,
+        skipped,
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
+    evict_finished_webdav_uploads_locked(&mut map);
+    map.insert(artifact_id.to_string(), status.clone());
+    status
+}
 
 fn canonical_artifact_id(file_path: &Path, downloads_dir: &Path) -> Option<String> {
     if let Some(id) = artifact_id_from_path(file_path, downloads_dir) {
@@ -420,6 +517,7 @@ fn begin_webdav_upload_tracking(artifact_id: &str, file_size: u64) -> (WebDAVUpl
         progress: 0,
         remote_url: None,
         error: None,
+        skipped: false,
         updated_at: Utc::now().to_rfc3339(),
     };
     map.insert(artifact_id.to_string(), initial.clone());
@@ -431,44 +529,70 @@ async fn execute_tracked_webdav_upload(
     file_path: PathBuf,
     file_size: u64,
     target: ipa_webtool_services::webdav::WebDAVTarget,
-) -> Result<String, ipa_webtool_services::webdav::WebDAVError> {
+    db: Arc<Mutex<Database>>,
+    check_existing: bool,
+) -> Result<ipa_webtool_services::webdav::WebDAVUploadOutcome, ipa_webtool_services::webdav::WebDAVError>
+{
     let progress_id = artifact_id.clone();
-    let result = ipa_webtool_services::webdav::upload_file_with_progress(
-        &target,
-        &file_path,
-        move |uploaded, total| {
-            let pct = calc_webdav_upload_progress(uploaded, total);
-            let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = map.get_mut(&progress_id) {
-                if entry.status == "uploading" && (pct != entry.progress || uploaded == total) {
-                    entry.uploaded_bytes = uploaded;
-                    entry.total_bytes = total;
-                    entry.progress = pct;
-                    entry.updated_at = Utc::now().to_rfc3339();
-                }
-            }
-        },
-    )
-    .await;
-
-    let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = map.get_mut(&artifact_id) {
-        match &result {
-            Ok(remote_url) => {
-                entry.status = "completed".to_string();
-                entry.uploaded_bytes = file_size;
-                entry.total_bytes = file_size;
-                entry.progress = 100;
-                entry.remote_url = Some(remote_url.clone());
-                entry.error = None;
-                entry.updated_at = Utc::now().to_rfc3339();
-            }
-            Err(e) => {
-                entry.status = "failed".to_string();
-                entry.error = Some(e.0.clone());
+    let on_progress = move |uploaded, total| {
+        let pct = calc_webdav_upload_progress(uploaded, total);
+        let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&progress_id) {
+            if entry.status == "uploading" && (pct != entry.progress || uploaded == total) {
+                entry.uploaded_bytes = uploaded;
+                entry.total_bytes = total;
+                entry.progress = pct;
                 entry.updated_at = Utc::now().to_rfc3339();
             }
         }
+    };
+    let result = if check_existing {
+        ipa_webtool_services::webdav::upload_file_with_progress(&target, &file_path, on_progress)
+            .await
+    } else {
+        ipa_webtool_services::webdav::upload_file_unchecked_with_progress(
+            &target,
+            &file_path,
+            on_progress,
+        )
+        .await
+    };
+
+    let now = Utc::now().to_rfc3339();
+    {
+        let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&artifact_id) {
+            match &result {
+                Ok(outcome) => {
+                    entry.status = "completed".to_string();
+                    entry.uploaded_bytes = file_size;
+                    entry.total_bytes = file_size;
+                    entry.progress = 100;
+                    entry.remote_url = Some(outcome.remote_url.clone());
+                    entry.error = None;
+                    entry.skipped = outcome.skipped;
+                    entry.updated_at = now.clone();
+                }
+                Err(e) => {
+                    entry.status = "failed".to_string();
+                    entry.error = Some(e.0.clone());
+                    entry.skipped = false;
+                    entry.updated_at = now.clone();
+                }
+            }
+        }
+    }
+
+    if let Ok(ref outcome) = result {
+        let path_str = file_path.to_string_lossy().to_string();
+        if let Ok(db_guard) = db.lock() {
+            let _ = db_guard.mark_download_record_webdav_uploaded(
+                &path_str,
+                &outcome.remote_url,
+                &now,
+            );
+        }
+        invalidate_webdav_remote_cache().await;
     }
 
     result
@@ -479,6 +603,7 @@ fn start_background_webdav_upload(
     file_path: PathBuf,
     file_size: u64,
     target: ipa_webtool_services::webdav::WebDAVTarget,
+    db: Arc<Mutex<Database>>,
 ) -> (WebDAVUploadStatus, bool) {
     let (status, started) = begin_webdav_upload_tracking(&artifact_id, file_size);
     if !started {
@@ -487,7 +612,8 @@ fn start_background_webdav_upload(
 
     tokio::spawn(async move {
         if let Err(e) =
-            execute_tracked_webdav_upload(artifact_id, file_path, file_size, target).await
+            execute_tracked_webdav_upload(artifact_id, file_path, file_size, target, db, false)
+                .await
         {
             log::warn!("[webdav] manual upload failed: {}", e);
         }
@@ -501,6 +627,7 @@ async fn run_auto_webdav_upload(
     file_path: &Path,
     downloads_dir: &Path,
     target: ipa_webtool_services::webdav::WebDAVTarget,
+    db: Arc<Mutex<Database>>,
 ) {
     if let Some(artifact_id) = canonical_artifact_id(file_path, downloads_dir) {
         let file_size = tokio::fs::metadata(file_path)
@@ -513,13 +640,27 @@ async fn run_auto_webdav_upload(
                 .await;
             return;
         }
-        job.append_log("[webdav] 开始上传到 WebDAV…".to_string())
+        job.append_log("[webdav] 检查远端备份并准备上传到 WebDAV…".to_string())
             .await;
-        match execute_tracked_webdav_upload(artifact_id, file_path.to_path_buf(), file_size, target)
-            .await
+        match execute_tracked_webdav_upload(
+            artifact_id,
+            file_path.to_path_buf(),
+            file_size,
+            target,
+            db,
+            true,
+        )
+        .await
         {
-            Ok(remote_url) => {
-                job.append_log(format!("[webdav] 上传完成: {}", remote_url))
+            Ok(outcome) if outcome.skipped => {
+                job.append_log(format!(
+                    "[webdav] 远端已存在同版本备份，已快速跳过: {}",
+                    outcome.remote_url
+                ))
+                .await;
+            }
+            Ok(outcome) => {
+                job.append_log(format!("[webdav] 上传完成: {}", outcome.remote_url))
                     .await;
             }
             Err(e) => {
@@ -528,12 +669,30 @@ async fn run_auto_webdav_upload(
             }
         }
     } else {
-        job.append_log("[webdav] 开始上传到 WebDAV…".to_string())
+        job.append_log("[webdav] 检查远端备份并准备上传到 WebDAV…".to_string())
             .await;
         match ipa_webtool_services::webdav::upload_file(&target, file_path).await {
-            Ok(remote_url) => {
-                job.append_log(format!("[webdav] 上传完成: {}", remote_url))
+            Ok(outcome) => {
+                let now = Utc::now().to_rfc3339();
+                let path_str = file_path.to_string_lossy().to_string();
+                if let Ok(db_guard) = db.lock() {
+                    let _ = db_guard.mark_download_record_webdav_uploaded(
+                        &path_str,
+                        &outcome.remote_url,
+                        &now,
+                    );
+                }
+                invalidate_webdav_remote_cache().await;
+                if outcome.skipped {
+                    job.append_log(format!(
+                        "[webdav] 远端已存在同版本备份，已快速跳过: {}",
+                        outcome.remote_url
+                    ))
                     .await;
+                } else {
+                    job.append_log(format!("[webdav] 上传完成: {}", outcome.remote_url))
+                        .await;
+                }
             }
             Err(e) => {
                 job.append_log(format!("[webdav] 上传失败: {}", e)).await;
@@ -1920,6 +2079,70 @@ fn is_placeholder_bundle_id(value: &str) -> bool {
     trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown.bundle")
 }
 
+fn is_placeholder_app_name(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed == "未知应用"
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("app id:") || lower.starts_with("app id ")
+}
+
+/// 生成支持中文/UTF-8 的 RFC 5987 Attachment Content-Disposition 头。
+/// 纯 ASCII 文件名只输出 `filename="..."`；含非 ASCII 字符时同时附带 ASCII 回退与 `filename*=UTF-8''...`。
+fn build_attachment_content_disposition(file_name: &str) -> ContentDisposition {
+    let clean = file_name
+        .replace(['\r', '\n', '"', '\\'], "_")
+        .trim()
+        .to_string();
+    let effective = if clean.is_empty() {
+        "download.ipa".to_string()
+    } else {
+        clean
+    };
+
+    if effective.is_ascii() {
+        return ContentDisposition {
+            disposition: DispositionType::Attachment,
+            parameters: vec![DispositionParam::Filename(effective)],
+        };
+    }
+
+    let ascii_fallback: String = effective
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed_fallback = ascii_fallback.trim_start_matches('_');
+    let ascii_fallback = if trimmed_fallback.is_empty() || trimmed_fallback == ".ipa" {
+        "download.ipa".to_string()
+    } else if trimmed_fallback.starts_with('-') {
+        format!("app{}", trimmed_fallback)
+    } else {
+        trimmed_fallback.to_string()
+    };
+
+    ContentDisposition {
+        disposition: DispositionType::Attachment,
+        parameters: vec![
+            DispositionParam::Filename(ascii_fallback),
+            DispositionParam::FilenameExt(ExtendedValue {
+                charset: Charset::Ext("UTF-8".to_string()),
+                language_tag: None,
+                value: effective.into_bytes(),
+            }),
+        ],
+    }
+}
+
 fn derive_delivery_decision(
     inspection: Option<&IpaInspection>,
     file_exists: bool,
@@ -2299,8 +2522,10 @@ fn sync_download_records_from_filesystem(db: &Database, downloads_dir: &Path) {
             ota_installable: None,
             install_method: None,
             inspection_json: None,
-            created_at: None,
             delisted: None,
+            webdav_remote_url: None,
+            webdav_uploaded_at: None,
+            created_at: None,
         };
         let _ = db.add_download_record(&inferred);
     }
@@ -2376,10 +2601,17 @@ fn build_download_task_slug(
         .or_else(|| app_ver_id.map(str::trim).filter(|value| !value.is_empty()))
         .unwrap_or("latest");
     let raw = format!("{}-{}-{}", name, app_id, version_part);
-    sanitize_ipa_filename(&raw)
-        .trim_end_matches(".ipa")
-        .trim_matches('_')
-        .to_string()
+    let ascii: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    ascii.trim_matches('_').to_string()
 }
 
 #[cfg(test)]
@@ -2621,6 +2853,115 @@ mod tests {
         let name = unique_download_task_name(&slug);
         assert!(name.len() <= 255);
         assert_ne!(name, unique_download_task_name(&slug));
+    }
+
+    #[test]
+    fn attachment_content_disposition_supports_ascii_and_unicode() {
+        let ascii = build_attachment_content_disposition("iSH-1.3.2@app.ish.iSH.ipa").to_string();
+        assert_eq!(ascii, "attachment; filename=\"iSH-1.3.2@app.ish.iSH.ipa\"");
+
+        let unicode =
+            build_attachment_content_disposition("香色闺阁-2.56.1@com.appbox.StandarReader.ipa")
+                .to_string();
+        assert!(unicode.starts_with("attachment; "), "{unicode}");
+        assert!(
+            unicode.contains("filename=\"app-2.56.1@com.appbox.StandarReader.ipa\""),
+            "{unicode}"
+        );
+        assert!(
+            unicode.contains("filename*=UTF-8''%E9%A6%99%E8%89%B2%E9%97%BA%E9%98%81"),
+            "{unicode}"
+        );
+        assert!(unicode.contains("@com.appbox.StandarReader.ipa"), "{unicode}");
+    }
+
+    #[test]
+    fn placeholder_app_name_and_archive_enrichment_work() {
+        assert!(is_placeholder_app_name(""));
+        assert!(is_placeholder_app_name("App ID: 1210562295"));
+        assert!(is_placeholder_app_name("app id 1282297037"));
+        assert!(is_placeholder_app_name("unknown"));
+        assert!(!is_placeholder_app_name("Thor"));
+        assert!(!is_placeholder_app_name("香色闺阁"));
+
+        let mut archive = ArchiveApp {
+            id: "1210562295".into(),
+            name: "App ID: 1210562295".into(),
+            icon_url: None,
+            icon_bak_url: None,
+            icon_base64: None,
+            icon_content_type: None,
+            bundle_id: Some("unknown.bundle".into()),
+            artist_name: None,
+            versions: vec![ArchiveVersion {
+                version_id: "830000001".into(),
+                version: "1.4.5".into(),
+                description: None,
+                released_at: None,
+                size_bytes: None,
+            }],
+            delisted: false,
+            added_at: "2026-12-15T00:00:00Z".into(),
+            added_by: "user".into(),
+        };
+        let records = vec![DownloadRecord {
+            id: Some(22),
+            job_id: Some("job-22".into()),
+            app_version_id: Some("830000002".into()),
+            app_name: "Thor".into(),
+            app_id: "1210562295".into(),
+            bundle_id: Some("com.pixelcyber.dake.thor".into()),
+            version: Some("1.3.4".into()),
+            account_email: "u@example.com".into(),
+            account_region: Some("CN".into()),
+            download_date: Some("2026-12-15T12:00:00Z".into()),
+            status: "completed".into(),
+            file_size: Some(123456),
+            file_path: Some("/tmp/Thor-1.3.4@com.pixelcyber.dake.thor.ipa".into()),
+            install_url: None,
+            artwork_url: Some("https://example.com/thor.png".into()),
+            artist_name: Some("PixelCyber".into()),
+            progress: Some(100),
+            error: None,
+            package_kind: None,
+            ota_installable: None,
+            install_method: None,
+            inspection_json: None,
+            delisted: Some(true),
+            webdav_remote_url: None,
+            webdav_uploaded_at: None,
+            created_at: None,
+        }];
+
+        merge_archive_with_download_records(&mut archive, &records);
+        assert_eq!(archive.name, "Thor");
+        assert_eq!(
+            archive.bundle_id.as_deref(),
+            Some("com.pixelcyber.dake.thor")
+        );
+        assert_eq!(archive.artist_name.as_deref(), Some("PixelCyber"));
+        assert!(archive.delisted);
+        assert_eq!(archive.versions.len(), 2);
+    }
+
+    #[test]
+    fn remote_url_matches_current_webdav_target_directory() {
+        let target = ipa_webtool_services::webdav::WebDAVTarget {
+            url: "http://192.168.2.12:5244/dav".into(),
+            username: "u".into(),
+            password: "p".into(),
+            remote_path: "/Hubu/Save/IOS/商店app备份".into(),
+        };
+        let matching = target.display_file_url("iSH-1.3.2@app.ish.iSH.ipa");
+        assert!(remote_url_matches_target(&matching, &target));
+        assert!(!remote_url_matches_target(
+            "http://192.168.2.12:5244/dav/other/iSH-1.3.2@app.ish.iSH.ipa",
+            &target
+        ));
+        assert!(!remote_url_matches_target(
+            "http://other.host/dav/Hubu/Save/IOS/iSH-1.3.2@app.ish.iSH.ipa",
+            &target
+        ));
     }
 
     #[actix_web::test]
@@ -3188,11 +3529,25 @@ mod tests {
         //    manual upload must still succeed.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let server_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_put_body = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let server_put_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reqs_clone = Arc::clone(&server_requests);
+        let body_clone = Arc::clone(&server_put_body);
+        let puts_clone = Arc::clone(&server_put_count);
         let server = tokio::spawn(async move {
-            let mut request_lines = Vec::new();
-            let mut put_body = Vec::new();
-            for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
+            let mut uploaded_len: Option<usize> = None;
+            loop {
+                let Ok((mut socket, _)) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap_or(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "done",
+                        )))
+                else {
+                    break;
+                };
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 16 * 1024];
                 let header_end = loop {
@@ -3205,7 +3560,7 @@ mod tests {
                 };
                 let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
                 let first_line = head.lines().next().unwrap_or("").to_string();
-                request_lines.push(first_line.clone());
+                reqs_clone.lock().unwrap().push(first_line.clone());
                 let length = head
                     .lines()
                     .find_map(|line| {
@@ -3219,24 +3574,48 @@ mod tests {
                     assert!(read > 0);
                     buf.extend_from_slice(&chunk[..read]);
                 }
-                if first_line.starts_with("MKCOL ") {
+                if first_line.starts_with("HEAD ") {
+                    if let Some(len) = uploaded_len {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                        );
+                        socket.write_all(resp.as_bytes()).await.unwrap();
+                    } else {
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await
+                            .unwrap();
+                    }
+                } else if first_line.starts_with("MKCOL ") {
                     socket
                         .write_all(
                             b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         )
                         .await
                         .unwrap();
-                } else {
-                    put_body = buf[header_end..header_end + length].to_vec();
+                } else if first_line.starts_with("PUT ") {
+                    puts_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let uploaded = buf[header_end..header_end + length].to_vec();
+                    uploaded_len = Some(uploaded.len());
+                    *body_clone.lock().unwrap() = uploaded;
                     socket
                         .write_all(
                             b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         )
                         .await
                         .unwrap();
+                } else if first_line.starts_with("PROPFIND ") {
+                    let xml = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/Demo-1.0@com.example.demo.ipa</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+                    let resp = format!(
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
                 }
             }
-            (request_lines, put_body)
         });
 
         db.lock()
@@ -3260,20 +3639,8 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert_eq!(body["data"]["artifactId"], artifact_id);
         assert_eq!(body["data"]["alreadyUploading"], false);
+        assert_eq!(body["data"]["alreadyBackedUp"], false);
         assert_eq!(body["data"]["upload"]["status"], "uploading");
-
-        let (request_lines, put_body) = server.await.unwrap();
-        assert!(
-            request_lines[0].contains("/dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD"),
-            "{request_lines:?}"
-        );
-        assert!(
-            request_lines[1].starts_with(
-                "PUT /dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/Demo-1.0@com.example.demo.ipa "
-            ),
-            "{request_lines:?}"
-        );
-        assert_eq!(put_body, ipa_content);
 
         let mut final_status = String::new();
         for _ in 0..40 {
@@ -3295,6 +3662,40 @@ mod tests {
         }
         assert_eq!(final_status, "completed");
 
+        {
+            let request_lines = server_requests.lock().unwrap();
+            assert!(
+                request_lines.iter().any(|l| l.starts_with(
+                    "PUT /dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/Demo-1.0@com.example.demo.ipa "
+                )),
+                "{request_lines:?}"
+            );
+            assert_eq!(*server_put_body.lock().unwrap(), ipa_content);
+            assert_eq!(
+                server_put_count.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+        }
+
+        // 5. Re-triggering backup for the exact same version must fast-skip with zero second PUT!
+        let second_trigger = actix_web::test::TestRequest::post()
+            .uri(&format!("/api/ipa-files/{artifact_id}/webdav-upload"))
+            .cookie(Cookie::new(ADMIN_SESSION_COOKIE, session_token.clone()))
+            .to_request();
+        let second_resp = actix_web::test::call_service(&app, second_trigger).await;
+        assert_eq!(second_resp.status(), actix_web::http::StatusCode::OK);
+        let second_body: serde_json::Value = actix_web::test::read_body_json(second_resp).await;
+        assert_eq!(second_body["ok"], true);
+        assert_eq!(second_body["data"]["alreadyBackedUp"], true);
+        assert_eq!(second_body["data"]["skipped"], true);
+        assert_eq!(second_body["data"]["upload"]["status"], "completed");
+        assert_eq!(
+            server_put_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // 6. Clearing in-memory map (simulating restart) must still show completed from DB / remote!
+        remove_webdav_upload_state(&artifact_id);
         let list_req = actix_web::test::TestRequest::get()
             .uri("/api/ipa-files")
             .to_request();
@@ -3309,6 +3710,7 @@ mod tests {
         assert_eq!(del_resp.status(), actix_web::http::StatusCode::OK);
         assert!(!snapshot_webdav_uploads().contains_key(&artifact_id));
 
+        server.abort();
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3325,6 +3727,9 @@ mod tests {
         let ipa_path = job_dir.join("Dedup-1.0@com.example.dedup.ipa");
         fs::write(&ipa_path, b"ipa-bytes").unwrap();
         let artifact_id = canonical_artifact_id(&ipa_path, &downloads_dir).unwrap();
+        let db = Arc::new(Mutex::new(
+            Database::new(root.join("dedup.db").to_str().unwrap()).unwrap(),
+        ));
 
         let (_, started) = begin_webdav_upload_tracking(&artifact_id, 9);
         assert!(started);
@@ -3340,7 +3745,7 @@ mod tests {
             remote_path: "/".to_string(),
         };
 
-        run_auto_webdav_upload(&job, &ipa_path, &downloads_dir, target).await;
+        run_auto_webdav_upload(&job, &ipa_path, &downloads_dir, target, db).await;
 
         // No duplicate connection must have been attempted against the WebDAV listener.
         let accept = tokio::time::timeout(Duration::from_millis(80), listener.accept()).await;
@@ -3454,14 +3859,21 @@ async fn start_download_direct(
 
     let appid = req.appid.clone();
     let app_ver_id = req.appVerId.clone();
-    let app_name_hint = req.appName.clone().filter(|value| !value.is_empty());
+    let app_name_hint = req
+        .appName
+        .clone()
+        .filter(|value| !is_placeholder_app_name(value));
     let bundle_id_hint = req
         .bundleId
         .clone()
         .filter(|value| !is_placeholder_bundle_id(value));
     let app_version_hint = req.appVersion.clone().filter(|value| !value.is_empty());
     let artwork_url_hint = req.artworkUrl.clone().filter(|value| !value.is_empty());
-    let artist_name_hint = req.artistName.clone().filter(|value| !value.is_empty());
+    let artist_name_hint = req
+        .artistName
+        .clone()
+        .filter(|value| !value.trim().is_empty() && value.trim() != "未知开发者");
+    let delisted_hint = req.delisted;
     let auto_purchase = req.autoPurchase;
     let account_email = account_store.account_email.clone();
     let account_region = data
@@ -3656,8 +4068,20 @@ async fn start_download_direct(
                         .and_then(|value| serde_json::to_string(value).ok());
                     let meta = result.metadata.clone();
 
-                    // 如果请求中没有 app_name 和 artwork_url，说明 App Store 查不到
-                    let is_delisted = app_name_hint.is_none() && artwork_url_hint.is_none();
+                    // 判定是否已下架：优先使用前端显式标记；若无真实商店名与图标（如直输 App ID），
+                    // 结合 iTunes Lookup 二次确认，避免把仍在商店的应用误标或漏标。
+                    let delisted_status: Option<bool> = if delisted_hint == Some(true) {
+                        Some(true)
+                    } else if app_name_hint.is_none() && artwork_url_hint.is_none() {
+                        match check_app_still_on_store(&appid, account_region.as_deref()).await {
+                            Some(still_on_store) => Some(!still_on_store),
+                            None => Some(true),
+                        }
+                    } else if artwork_url_hint.is_some() {
+                        Some(false)
+                    } else {
+                        None
+                    };
 
                     let record = DownloadRecord {
                         id: None,
@@ -3714,7 +4138,9 @@ async fn start_download_direct(
                         ota_installable: Some(decision.ota_installable),
                         install_method: Some(decision.install_method),
                         inspection_json,
-                        delisted: if is_delisted { Some(true) } else { None },
+                        delisted: delisted_status,
+                        webdav_remote_url: None,
+                        webdav_uploaded_at: None,
                         created_at: None,
                     };
                     if let Err(e) = db
@@ -3724,6 +4150,7 @@ async fn start_download_direct(
                     {
                         eprintln!("[record] Failed to save download record: {}", e);
                     }
+                    invalidate_local_delisted_candidates_cache().await;
 
                     // Mark ready only once the record exists, so the job-info request that
                     // follows the "ready" event already sees the persisted record and its
@@ -3749,6 +4176,7 @@ async fn start_download_direct(
                             Path::new(&file_path),
                             &downloads_dir_for_task,
                             target,
+                            db.clone(),
                         )
                         .await;
                     }
@@ -3876,10 +4304,7 @@ async fn download_file(
     let file = fs::NamedFile::open_async(path)
         .await
         .map_err(ErrorNotFound)?
-        .set_content_disposition(ContentDisposition {
-            disposition: DispositionType::Attachment,
-            parameters: vec![DispositionParam::Filename(file_name)],
-        });
+        .set_content_disposition(build_attachment_content_disposition(&file_name));
 
     Ok(file)
 }
@@ -4844,8 +5269,10 @@ async fn upload_ipa(mut payload: Multipart, data: web::Data<AppState>) -> impl R
             ota_installable: Some(decision.ota_installable),
             install_method: Some(decision.install_method),
             inspection_json,
-            created_at: None,
             delisted: None,
+            webdav_remote_url: None,
+            webdav_uploaded_at: None,
+            created_at: None,
         };
         let _ = db.add_download_record(&record);
     }
@@ -6327,18 +6754,40 @@ async fn download_record_file(
     Ok(fs::NamedFile::open_async(path)
         .await
         .map_err(ErrorNotFound)?
-        .set_content_disposition(ContentDisposition {
-            disposition: DispositionType::Attachment,
-            parameters: vec![DispositionParam::Filename(file_name)],
-        }))
+        .set_content_disposition(build_attachment_content_disposition(&file_name)))
 }
 
 async fn get_ipa_files(req: HttpRequest, data: web::Data<AppState>) -> impl Responder {
     let base_url = build_base_url(&req);
+    backfill_missing_delisted_flags(&data.db).await;
+
+    let webdav_target = {
+        let db_guard = data.db.lock().unwrap_or_else(|e| e.into_inner());
+        db_guard
+            .get_webdav_config()
+            .ok()
+            .flatten()
+            .and_then(|c| ipa_webtool_services::webdav::target_from_config(&c))
+    };
+    let remote_filenames = match webdav_target.as_ref() {
+        Some(target) => fetch_cached_webdav_filenames(target).await,
+        None => HashSet::new(),
+    };
+
     let db = data.db.clone();
     let downloads_dir = data.downloads_dir.clone();
     // Directory walk + ZIP reads are blocking work: keep them off the async worker.
-    match web::block(move || list_ipa_artifacts(&db, &downloads_dir, &base_url)).await {
+    match web::block(move || {
+        list_ipa_artifacts(
+            &db,
+            &downloads_dir,
+            &base_url,
+            webdav_target.as_ref(),
+            &remote_filenames,
+        )
+    })
+    .await
+    {
         Ok(items) => HttpResponse::Ok().json(ApiResponse::success(items)),
         Err(error) => HttpResponse::InternalServerError().json(ApiResponse::<String>::error(
             format!("获取 IPA 列表失败: {}", error),
@@ -6354,6 +6803,8 @@ fn list_ipa_artifacts(
     db: &Mutex<Database>,
     downloads_dir: &Path,
     base_url: &str,
+    webdav_target: Option<&ipa_webtool_services::webdav::WebDAVTarget>,
+    remote_filenames: &HashSet<String>,
 ) -> Vec<IpaArtifactView> {
     let records = {
         let db = db.lock().unwrap_or_else(|e| e.into_inner());
@@ -6361,6 +6812,29 @@ fn list_ipa_artifacts(
         sync_download_records_from_filesystem(&db, downloads_dir);
         db.get_all_download_records().unwrap_or_default()
     };
+
+    let mut version_backup_by_key: HashMap<(String, String), (String, String)> = HashMap::new();
+    if let Some(target) = webdav_target {
+        for record in &records {
+            if let Some(remote_url) = record.webdav_remote_url.as_deref() {
+                if !remote_url_matches_target(remote_url, target) {
+                    continue;
+                }
+                let updated_at = record
+                    .webdav_uploaded_at
+                    .clone()
+                    .or_else(|| record.download_date.clone())
+                    .unwrap_or_else(|| Utc::now().to_rfc3339());
+                if !record.app_id.trim().is_empty() && record.app_id != "unknown" {
+                    if let Some(ver) = record.version.as_deref().filter(|v| !v.trim().is_empty()) {
+                        version_backup_by_key
+                            .entry((record.app_id.clone(), ver.to_string()))
+                            .or_insert_with(|| (remote_url.to_string(), updated_at));
+                    }
+                }
+            }
+        }
+    }
 
     let mut record_by_path = HashMap::new();
     for record in records {
@@ -6440,7 +6914,91 @@ fn list_ipa_artifacts(
                 .then(|| ipa_webtool_services::extract_itunes_metadata_from_ipa(&artifact.path))
                 .flatten();
 
-            let webdav_upload = webdav_uploads.get(&artifact.id).cloned();
+            let resolved_app_id = record_app_id
+                .or_else(|| ipa_meta.as_ref().and_then(|m| m.item_id.clone()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let resolved_version = record_version
+                .or_else(|| {
+                    ipa_meta
+                        .as_ref()
+                        .and_then(|m| m.bundle_short_version.clone())
+                })
+                .or_else(|| ipa_meta.as_ref().and_then(|m| m.bundle_version.clone()));
+
+            // 合并内存态、SQLite 持久化态（含同版本备份）、远端 WebDAV 目录核对态
+            let webdav_upload = webdav_uploads
+                .get(&artifact.id)
+                .filter(|state| {
+                    if state.status != "completed" {
+                        return true;
+                    }
+                    match (webdav_target, state.remote_url.as_deref()) {
+                        (Some(target), Some(url)) => remote_url_matches_target(url, target),
+                        _ => false,
+                    }
+                })
+                .cloned()
+                .or_else(|| {
+                    let target = webdav_target?;
+                    if let Some(remote_url) = record
+                        .as_ref()
+                        .and_then(|r| r.webdav_remote_url.as_deref())
+                        .filter(|url| remote_url_matches_target(url, target))
+                    {
+                        let updated_at = record
+                            .as_ref()
+                            .and_then(|r| r.webdav_uploaded_at.clone())
+                            .or_else(|| artifact.modified_at.map(|dt| dt.to_rfc3339()))
+                            .unwrap_or_else(|| Utc::now().to_rfc3339());
+                        return Some(WebDAVUploadStatus {
+                            status: "completed".to_string(),
+                            uploaded_bytes: artifact.file_size,
+                            total_bytes: artifact.file_size,
+                            progress: 100,
+                            remote_url: Some(remote_url.to_string()),
+                            error: None,
+                            skipped: false,
+                            updated_at,
+                        });
+                    }
+                    if let Some(ref ver) = resolved_version {
+                        if let Some((remote_url, updated_at)) =
+                            version_backup_by_key.get(&(resolved_app_id.clone(), ver.clone()))
+                        {
+                            return Some(WebDAVUploadStatus {
+                                status: "completed".to_string(),
+                                uploaded_bytes: artifact.file_size,
+                                total_bytes: artifact.file_size,
+                                progress: 100,
+                                remote_url: Some(remote_url.clone()),
+                                error: None,
+                                skipped: false,
+                                updated_at: updated_at.clone(),
+                            });
+                        }
+                    }
+                    if remote_filenames.contains(&artifact.file_name) {
+                        return Some(WebDAVUploadStatus {
+                            status: "completed".to_string(),
+                            uploaded_bytes: artifact.file_size,
+                            total_bytes: artifact.file_size,
+                            progress: 100,
+                            remote_url: Some(target.display_file_url(&artifact.file_name)),
+                            error: None,
+                            skipped: false,
+                            updated_at: artifact
+                                .modified_at
+                                .map(|dt| dt.to_rfc3339())
+                                .unwrap_or_else(|| Utc::now().to_rfc3339()),
+                        });
+                    }
+                    None
+                });
+
+            let delisted = record
+                .as_ref()
+                .and_then(|item| item.delisted)
+                .unwrap_or(false);
 
             IpaArtifactView {
                 id: artifact.id,
@@ -6456,18 +7014,10 @@ fn list_ipa_artifacts(
                             .and_then(|m| m.bundle_display_name.clone())
                     })
                     .unwrap_or(fallback_name),
-                app_id: record_app_id
-                    .or_else(|| ipa_meta.as_ref().and_then(|m| m.item_id.clone()))
-                    .unwrap_or_else(|| "unknown".to_string()),
+                app_id: resolved_app_id,
                 bundle_id: record_bundle_id
                     .or_else(|| ipa_meta.as_ref().and_then(|m| m.bundle_id.clone())),
-                version: record_version
-                    .or_else(|| {
-                        ipa_meta
-                            .as_ref()
-                            .and_then(|m| m.bundle_short_version.clone())
-                    })
-                    .or_else(|| ipa_meta.as_ref().and_then(|m| m.bundle_version.clone())),
+                version: resolved_version,
                 app_version_id: record_app_version_id,
                 account_email: record.as_ref().map(|item| item.account_email.clone()),
                 account_region: record.as_ref().and_then(|item| item.account_region.clone()),
@@ -6482,6 +7032,7 @@ fn list_ipa_artifacts(
                 ota_installable: decision.ota_installable,
                 install_method: decision.install_method,
                 inspection,
+                delisted,
                 webdav_upload,
             }
         })
@@ -6513,10 +7064,7 @@ async fn download_ipa_file(
     Ok(fs::NamedFile::open_async(file_path)
         .await
         .map_err(ErrorNotFound)?
-        .set_content_disposition(ContentDisposition {
-            disposition: DispositionType::Attachment,
-            parameters: vec![DispositionParam::Filename(file_name)],
-        }))
+        .set_content_disposition(build_attachment_content_disposition(&file_name)))
 }
 
 async fn cleanup_empty_jobs_parent(path_buf: &Path, downloads_dir: &Path) {
@@ -6619,12 +7167,76 @@ async fn upload_ipa_file_to_webdav(
 
     let canonical_id =
         canonical_artifact_id(&file_path, &data.downloads_dir).unwrap_or(artifact_id);
-    let (status, started) =
-        start_background_webdav_upload(canonical_id.clone(), file_path, file_size, target);
+
+    // 1. 正在上传中则直接复用当前进度
+    if let Some(existing) = snapshot_webdav_uploads().get(&canonical_id).cloned() {
+        if existing.status == "uploading" {
+            return HttpResponse::Ok().json(ApiResponse::success(serde_json::json!({
+                "artifactId": canonical_id,
+                "alreadyUploading": true,
+                "alreadyBackedUp": false,
+                "skipped": false,
+                "upload": existing,
+            })));
+        }
+    }
+
+    // 2. 远端同版本去重快速检查：若 WebDAV 已有同版本完整备份则直接快速跳过，禁止重复上传
+    let remote_name = match ipa_webtool_services::webdav::remote_filename(&file_path) {
+        Ok(name) => name,
+        Err(e) => {
+            return HttpResponse::BadRequest()
+                .json(ApiResponse::<String>::error(format!("无法解析文件名: {}", e)));
+        }
+    };
+    match ipa_webtool_services::webdav::check_remote_file_exists(&target, &remote_name, file_size)
+        .await
+    {
+        Ok(Some(existing_url)) => {
+            let status =
+                set_webdav_upload_completed(&canonical_id, file_size, existing_url.clone(), true);
+            let path_str = file_path.to_string_lossy().to_string();
+            if let Ok(db_guard) = data.db.lock() {
+                let _ = db_guard.mark_download_record_webdav_uploaded(
+                    &path_str,
+                    &existing_url,
+                    &status.updated_at,
+                );
+            }
+            invalidate_webdav_remote_cache().await;
+            return HttpResponse::Ok().json(ApiResponse::success(serde_json::json!({
+                "artifactId": canonical_id,
+                "alreadyUploading": false,
+                "alreadyBackedUp": true,
+                "skipped": true,
+                "upload": status,
+            })));
+        }
+        Err(e) => {
+            return HttpResponse::BadRequest().json(ApiResponse::<String>::error(e.0));
+        }
+        Ok(None) => {
+            // 远端不存在（可能已被手动删除），清理过期 DB 标记后继续上传
+            let path_str = file_path.to_string_lossy().to_string();
+            if let Ok(db_guard) = data.db.lock() {
+                let _ = db_guard.clear_download_record_webdav_uploaded(&path_str);
+            }
+        }
+    }
+
+    let (status, started) = start_background_webdav_upload(
+        canonical_id.clone(),
+        file_path,
+        file_size,
+        target,
+        data.db.clone(),
+    );
 
     let payload = serde_json::json!({
         "artifactId": canonical_id,
         "alreadyUploading": !started,
+        "alreadyBackedUp": false,
+        "skipped": false,
         "upload": status,
     });
 
@@ -7291,44 +7903,229 @@ async fn fetch_community_delisted_app(app_id: &str) -> Option<CommunityDelistedA
     Some(app)
 }
 
-/// 检查应用是否仍在 App Store 上架
-/// 返回 true 表示仍在商店（不应作为下架候选）
-async fn check_app_still_on_store(app_id: &str) -> bool {
+/// 检查应用是否仍在 App Store 上架。
+/// 按优先地区（账号地区 -> US -> CN 去重）探测：
+/// - 任意地区返回 `resultCount > 0` -> `Some(true)`（仍在商店）
+/// - 全部探测地区均正常返回 200 且 `resultCount == 0` -> `Some(false)`（确认已下架）
+/// - 发生网络/非 200 错误且未命中任何上架记录 -> `None`（状态不确定，不误标）
+async fn check_app_still_on_store(app_id: &str, preferred_region: Option<&str>) -> Option<bool> {
     {
         let cache = STORE_STATUS_CACHE.read().await;
         if let Some((cached_at, still_on_store)) = cache.get(app_id) {
             if cached_at.elapsed().as_secs() < STORE_STATUS_CACHE_TTL_SECS {
-                return *still_on_store;
+                return Some(*still_on_store);
             }
         }
     }
 
-    let url = format!(
-        "https://itunes.apple.com/lookup?id={}&country=CN",
-        urlencoding::encode(app_id)
-    );
+    let mut regions: Vec<String> = Vec::with_capacity(3);
+    if let Some(pref) = preferred_region
+        .map(str::trim)
+        .filter(|r| r.len() >= 2 && r.len() <= 3)
+    {
+        regions.push(pref.to_uppercase());
+    }
+    for fallback in ["US", "CN"] {
+        if !regions.iter().any(|r| r.eq_ignore_ascii_case(fallback)) {
+            regions.push(fallback.to_string());
+        }
+    }
+
     let client = build_http_client();
-    let still_on_store = match client.get(&url).send().await {
-        Ok(response) if response.status().is_success() => {
-            match response.json::<serde_json::Value>().await {
-                Ok(json) => {
-                    json.get("resultCount")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0)
-                        > 0
+    let mut all_ok = true;
+    let mut checked_any = false;
+    for region in &regions {
+        let url = format!(
+            "https://itunes.apple.com/lookup?id={}&country={}",
+            urlencoding::encode(app_id),
+            urlencoding::encode(region)
+        );
+        match client.get(&url).send().await {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<serde_json::Value>().await {
+                    Ok(json) => {
+                        checked_any = true;
+                        let count = json
+                            .get("resultCount")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        if count > 0 {
+                            let mut cache = STORE_STATUS_CACHE.write().await;
+                            cache.insert(app_id.to_string(), (Instant::now(), true));
+                            return Some(true);
+                        }
+                    }
+                    Err(_) => {
+                        all_ok = false;
+                    }
                 }
-                Err(_) => false,
+            }
+            _ => {
+                all_ok = false;
             }
         }
-        _ => false,
+    }
+
+    if checked_any && all_ok {
+        let mut cache = STORE_STATUS_CACHE.write().await;
+        cache.insert(app_id.to_string(), (Instant::now(), false));
+        return Some(false);
+    }
+
+    None
+}
+
+/// 为历史记录中 `delisted IS NULL` 的已完成下载回填下架标记（按 app_id 去重并并发探测，
+/// 结果写回 SQLite，后续请求零网络开销）。
+async fn backfill_missing_delisted_flags(db: &Arc<Mutex<Database>>) -> bool {
+    let pending: Vec<(String, Option<String>)> = {
+        let db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
+        let records = db_guard.get_all_download_records().unwrap_or_default();
+        let mut seen: HashMap<String, Option<String>> = HashMap::new();
+        for record in records {
+            if record.delisted.is_some() {
+                continue;
+            }
+            if !record.status.eq_ignore_ascii_case("completed") {
+                continue;
+            }
+            if !is_valid_app_id(&record.app_id) {
+                continue;
+            }
+            let file_exists = record
+                .file_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .is_some_and(|p| Path::new(p).exists());
+            if !file_exists {
+                continue;
+            }
+            seen.entry(record.app_id)
+                .or_insert_with(|| record.account_region.filter(|r| !r.trim().is_empty()));
+        }
+        seen.into_iter().collect()
     };
 
-    {
-        let mut cache = STORE_STATUS_CACHE.write().await;
-        cache.insert(app_id.to_string(), (Instant::now(), still_on_store));
+    if pending.is_empty() {
+        return false;
     }
 
-    still_on_store
+    let results: Vec<(String, bool)> = stream::iter(pending)
+        .map(|(app_id, region)| async move {
+            let status = check_app_still_on_store(&app_id, region.as_deref()).await;
+            (app_id, status)
+        })
+        .buffer_unordered(STORE_STATUS_CHECK_CONCURRENCY)
+        .filter_map(|(app_id, status)| async move {
+            status.map(|still_on_store| (app_id, !still_on_store))
+        })
+        .collect()
+        .await;
+
+    if results.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    if let Ok(db_guard) = db.lock() {
+        for (app_id, is_delisted) in results {
+            if let Ok(updated) = db_guard.update_download_records_delisted_by_app_id(&app_id, is_delisted) {
+                if updated > 0 {
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        invalidate_local_delisted_candidates_cache().await;
+    }
+    changed
+}
+
+/// 从已完成下载记录补全本地收藏/贡献条目中缺失或占位符的元信息（如 `App ID: xxx` / `unknown.bundle`）。
+fn enrich_archive_app_from_records(app: &mut ArchiveApp, records: &[DownloadRecord]) {
+    let matching: Vec<&DownloadRecord> = records
+        .iter()
+        .filter(|r| r.app_id == app.id && r.status.eq_ignore_ascii_case("completed"))
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+
+    for rec in &matching {
+        if is_placeholder_app_name(&app.name) && !is_placeholder_app_name(&rec.app_name) {
+            app.name = rec.app_name.clone();
+        }
+        if app
+            .bundle_id
+            .as_deref()
+            .is_none_or(is_placeholder_bundle_id)
+        {
+            if let Some(ref bid) = rec.bundle_id {
+                if !is_placeholder_bundle_id(bid) {
+                    app.bundle_id = Some(bid.clone());
+                }
+            }
+        }
+        if app.icon_url.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            if let Some(ref url) = rec.artwork_url {
+                if !url.trim().is_empty() {
+                    app.icon_url = Some(url.clone());
+                }
+            }
+        }
+        if app
+            .artist_name
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty() || v.trim() == "未知开发者")
+        {
+            if let Some(ref artist) = rec.artist_name {
+                if !artist.trim().is_empty() && artist.trim() != "未知开发者" {
+                    app.artist_name = Some(artist.clone());
+                }
+            }
+        }
+        if rec.delisted == Some(true) {
+            app.delisted = true;
+        }
+    }
+}
+
+/// 贡献流程合并本地归档与下载记录版本，确保名称、Bundle ID、图标与版本列表完整。
+fn merge_archive_with_download_records(app: &mut ArchiveApp, records: &[DownloadRecord]) {
+    enrich_archive_app_from_records(app, records);
+    for rec in records
+        .iter()
+        .filter(|r| r.app_id == app.id && r.status.eq_ignore_ascii_case("completed"))
+    {
+        let version_id = rec
+            .app_version_id
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| rec.version.clone().filter(|value| !value.trim().is_empty()))
+            .unwrap_or_default();
+        let version_label = rec
+            .version
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        if version_id.trim().is_empty() && version_label == "unknown" {
+            continue;
+        }
+        let exists = app.versions.iter().any(|v| {
+            (!version_id.is_empty() && v.version_id == version_id)
+                || (version_label != "unknown" && v.version == version_label)
+        });
+        if !exists {
+            app.versions.push(ArchiveVersion {
+                version_id,
+                version: version_label,
+                description: Some("由本地下载记录聚合".to_string()),
+                released_at: None,
+                size_bytes: rec.file_size,
+            });
+        }
+    }
 }
 
 /// 从本地 archive JSON 补全应用元信息（名称、图标）
@@ -7445,39 +8242,52 @@ async fn build_local_delisted_candidates(
         }
     }
 
-    // 第二阶段：从本地 archive JSON 补全缺失的 name / icon / artist_name
+    // 第二阶段：从本地 archive JSON 补全缺失的真实 name / icon（禁止用占位符覆盖真实名）
     for (app_id, candidate) in grouped.iter_mut() {
         if let Some(archive_app) = load_archive_app_by_id(app_id) {
-            if candidate.name.trim().is_empty() && !archive_app.name.trim().is_empty() {
+            if is_placeholder_app_name(&candidate.name)
+                && !is_placeholder_app_name(&archive_app.name)
+            {
                 candidate.name = archive_app.name.clone();
+            }
+            if candidate
+                .bundle_id
+                .as_deref()
+                .is_none_or(is_placeholder_bundle_id)
+            {
+                if let Some(ref bid) = archive_app.bundle_id {
+                    if !is_placeholder_bundle_id(bid) {
+                        candidate.bundle_id = Some(bid.clone());
+                    }
+                }
             }
             if candidate.icon_url.is_none() {
                 candidate.icon_url = archive_app.icon_url.clone();
             }
-            // ArchiveApp 没有直接存 artist_name，跳过
         }
     }
 
-    // 第三阶段：先做本地过滤（已本地归档 / 本地文件不存在），再并发确认是否仍在商店。
-    // 逐个串行查询 iTunes lookup 时，N 个候选会叠加 N 次网络往返。
+    // 第三阶段：先做本地过滤（本地文件存在；不再排除本地已收藏的应用，已收藏的下架应用同样可以贡献到社区），
+    // 再并发确认是否仍在商店。
     let pending = grouped
         .into_iter()
-        .filter(|(app_id, candidate)| {
-            !candidate.already_archived_locally
-                && all_records_for_app.get(app_id).is_some_and(|recs| {
-                    recs.iter().any(|r| {
-                        r.file_path
-                            .as_ref()
-                            .filter(|p| !p.trim().is_empty())
-                            .is_some_and(|p| std::path::Path::new(p).exists())
-                    })
+        .filter(|(app_id, _)| {
+            all_records_for_app.get(app_id).is_some_and(|recs| {
+                recs.iter().any(|r| {
+                    r.file_path
+                        .as_ref()
+                        .filter(|p| !p.trim().is_empty())
+                        .is_some_and(|p| std::path::Path::new(p).exists())
                 })
+            })
         })
         .collect::<Vec<_>>();
 
     let mut items = stream::iter(pending)
         .map(|(app_id, candidate)| async move {
-            let still_on_store = check_app_still_on_store(&app_id).await;
+            let preferred_region = candidate.countries.first().cloned();
+            let still_on_store =
+                check_app_still_on_store(&app_id, preferred_region.as_deref()).await == Some(true);
             (candidate, still_on_store)
         })
         .buffer_unordered(STORE_STATUS_CHECK_CONCURRENCY)
@@ -7703,7 +8513,21 @@ async fn save_webdav_config(
             &password,
             req.remote_path.trim(),
         ) {
-        Ok(_) => HttpResponse::Ok().json(ApiResponse::success(true)),
+        Ok(_) => {
+            let new_target = ipa_webtool_services::webdav::target_from_config(
+                &ipa_webtool_services::WebDAVConfig {
+                    enabled: req.enabled,
+                    url: req.url.trim().to_string(),
+                    username: req.username.trim().to_string(),
+                    password: password.clone(),
+                    remote_path: req.remote_path.trim().to_string(),
+                    updated_at: None,
+                },
+            );
+            clear_mismatched_webdav_uploads(new_target.as_ref());
+            invalidate_webdav_remote_cache().await;
+            HttpResponse::Ok().json(ApiResponse::success(true))
+        }
         Err(e) => HttpResponse::InternalServerError().json(ApiResponse::<()>::error(format!(
             "保存 WebDAV 配置失败: {}",
             e
@@ -7722,7 +8546,11 @@ async fn delete_webdav_config(
         .unwrap_or_else(|e| e.into_inner())
         .delete_webdav_config()
     {
-        Ok(_) => HttpResponse::Ok().json(ApiResponse::success(true)),
+        Ok(_) => {
+            clear_mismatched_webdav_uploads(None);
+            invalidate_webdav_remote_cache().await;
+            HttpResponse::Ok().json(ApiResponse::success(true))
+        }
         Err(e) => HttpResponse::InternalServerError().json(ApiResponse::<()>::error(format!(
             "删除 WebDAV 配置失败: {}",
             e
@@ -7915,18 +8743,22 @@ async fn publish_community_archive(
     // 目标仓库（支持环境变量覆盖）
     let (owner, repo) = community_archive_repo();
 
-    // 从 local archive 或 download records 加载 app 数据
+    // 从 local archive 或 download records 加载 app 数据（并从下载记录补全真实名称/Bundle ID/版本）
+    backfill_missing_delisted_flags(&data.db).await;
+    let all_records = {
+        let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
+        normalize_download_record_artifact_paths(&db, &data.downloads_dir);
+        sync_download_records_from_filesystem(&db, &data.downloads_dir);
+        db.get_all_download_records().unwrap_or_default()
+    };
     let file_path = archive_file_path(&app_id);
     let (app, source) = match load_archive_app_from_path(&file_path) {
-        Ok(Some(app)) => (app, "local-archive".to_string()),
+        Ok(Some(mut app)) => {
+            merge_archive_with_download_records(&mut app, &all_records);
+            (app, "local-archive".to_string())
+        }
         Ok(None) => {
-            let records = {
-                let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
-                normalize_download_record_artifact_paths(&db, &data.downloads_dir);
-                sync_download_records_from_filesystem(&db, &data.downloads_dir);
-                db.get_all_download_records().unwrap_or_default()
-            };
-            let candidates = build_local_delisted_candidates(records).await;
+            let candidates = build_local_delisted_candidates(all_records.clone()).await;
             match candidates.iter().find(|c| c.id == app_id) {
                 Some(candidate) => (
                     to_archive_app_from_candidate(candidate),
@@ -8208,7 +9040,15 @@ fn resolve_archive_dir() -> PathBuf {
         .clone()
 }
 
-async fn get_archive_apps() -> impl Responder {
+async fn get_archive_apps(data: web::Data<AppState>) -> impl Responder {
+    backfill_missing_delisted_flags(&data.db).await;
+    let records = data
+        .db
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_all_download_records()
+        .unwrap_or_default();
+
     let archive_dir = resolve_archive_dir();
     let mut apps: Vec<ArchiveApp> = Vec::new();
 
@@ -8219,7 +9059,8 @@ async fn get_archive_apps() -> impl Responder {
                 continue;
             }
             if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Ok(app) = serde_json::from_str::<ArchiveApp>(&content) {
+                if let Ok(mut app) = serde_json::from_str::<ArchiveApp>(&content) {
+                    enrich_archive_app_from_records(&mut app, &records);
                     apps.push(app);
                 }
             }
@@ -8244,15 +9085,25 @@ async fn add_archive_app(body: web::Json<AddArchiveRequest>) -> impl Responder {
 
     let _archive_guard = ARCHIVE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file_path = archive_file_path(&body.app_id);
+    let clean_bundle_id = body
+        .bundle_id
+        .clone()
+        .filter(|value| !is_placeholder_bundle_id(value));
     let mut app = match load_archive_app_from_path(&file_path) {
         Ok(Some(existing)) => ArchiveApp {
             id: body.app_id.clone(),
-            name: body.app_name.clone(),
+            name: if is_placeholder_app_name(&body.app_name)
+                && !is_placeholder_app_name(&existing.name)
+            {
+                existing.name
+            } else {
+                body.app_name.clone()
+            },
             icon_url: body.icon_url.clone().or(existing.icon_url.clone()),
             icon_bak_url: existing.icon_bak_url,
             icon_base64: existing.icon_base64,
             icon_content_type: existing.icon_content_type,
-            bundle_id: body.bundle_id.clone().or(existing.bundle_id.clone()),
+            bundle_id: clean_bundle_id.or(existing.bundle_id.clone()),
             artist_name: body.artist_name.clone().or(existing.artist_name.clone()),
             versions: existing.versions,
             delisted: existing.delisted,
@@ -8266,7 +9117,7 @@ async fn add_archive_app(body: web::Json<AddArchiveRequest>) -> impl Responder {
             icon_bak_url: None,
             icon_base64: None,
             icon_content_type: None,
-            bundle_id: body.bundle_id.clone(),
+            bundle_id: clean_bundle_id,
             artist_name: body.artist_name.clone(),
             versions: Vec::new(),
             delisted: false,
@@ -8380,7 +9231,8 @@ async fn get_community_delisted_app(path: web::Path<String>) -> impl Responder {
 }
 
 async fn get_local_delisted_candidates(data: web::Data<AppState>) -> impl Responder {
-    {
+    let backfilled = backfill_missing_delisted_flags(&data.db).await;
+    if !backfilled {
         let cache = LOCAL_DELISTED_CANDIDATES_CACHE.read().await;
         if let Some((cached_at, candidates)) = cache.as_ref() {
             if cached_at.elapsed().as_secs() < LOCAL_DELISTED_CANDIDATES_CACHE_TTL_SECS {
@@ -8419,17 +9271,22 @@ async fn prepare_community_contribution(
         return invalid_app_id_response();
     }
 
+    backfill_missing_delisted_flags(&data.db).await;
+    let all_records = {
+        let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
+        normalize_download_record_artifact_paths(&db, &data.downloads_dir);
+        sync_download_records_from_filesystem(&db, &data.downloads_dir);
+        db.get_all_download_records().unwrap_or_default()
+    };
+
     let local_path = archive_file_path(&app_id);
     let (app, source) = match load_archive_app_from_path(&local_path) {
-        Ok(Some(app)) => (app, "local-archive".to_string()),
+        Ok(Some(mut app)) => {
+            merge_archive_with_download_records(&mut app, &all_records);
+            (app, "local-archive".to_string())
+        }
         Ok(None) => {
-            let records = {
-                let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
-                normalize_download_record_artifact_paths(&db, &data.downloads_dir);
-                sync_download_records_from_filesystem(&db, &data.downloads_dir);
-                db.get_all_download_records().unwrap_or_default()
-            };
-            let candidates = build_local_delisted_candidates(records).await;
+            let candidates = build_local_delisted_candidates(all_records.clone()).await;
             match candidates.iter().find(|candidate| candidate.id == app_id) {
                 Some(candidate) => (
                     to_archive_app_from_candidate(candidate),

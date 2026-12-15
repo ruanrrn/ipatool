@@ -205,12 +205,16 @@
               :webdav-configured="webdavConfigured"
               :selectable="selectMode"
               :selected="selectedIds.has(item.id)"
+              :can-contribute="canContributeArtifact(item)"
+              :contributing="contributingAppId === String(item.appId || '')"
+              :community-status="getArtifactCommunityStatus(item)"
               @download="download"
               @install="openArtifactInstall"
               @upload-webdav="uploadArtifactToWebdav"
               @open-menu="openArtifactMenu"
               @remove="removeArtifact"
               @toggle-select="toggleArtifactSelect"
+              @contribute="handleContributeArtifact"
             />
           </div>
         </section>
@@ -275,6 +279,18 @@
       @trigger-install="install"
       @download-ipa="handleOtaDownload"
     />
+
+    <!-- Community Delisted Contribution PR Dialog -->
+    <ArchivePublishDialog
+      v-model:visible="publishDialog.visible"
+      v-model:notes="publishDialog.notes"
+      :app-name="publishDialog.appName"
+      :preview-json="publishDialog.previewJson"
+      :warnings="publishDialog.warnings"
+      :loading="publishDialog.loading"
+      :result="publishDialog.result"
+      @publish="handlePublishCommunity"
+    />
   </div>
 </template>
 
@@ -286,10 +302,13 @@ import { apiFetch } from '../utils/api.js'
 import { reconcileWebdavUploadsSnapshot } from '../utils/webdavUploads.js'
 import { useJobPolling } from '../composables/useJobPolling.js'
 import { useBatchTasks } from '../composables/useBatchTasks.js'
+import { useArchivePublish } from '../composables/useArchivePublish.js'
+import { normalizeDelistedPayload } from '../utils/archiveNormalize.js'
 import { Toast } from './MobileToast.vue'
 import { Confirm } from './MobileConfirm.vue'
 import IpaActiveTaskCard from './IpaActiveTaskCard.vue'
 import IpaArtifactCard from './IpaArtifactCard.vue'
+import ArchivePublishDialog from './ArchivePublishDialog.vue'
 import BatchQueue from './BatchQueue.vue'
 import UActionSheet from './ui/UActionSheet.vue'
 import InstallGuideSheet from './ui/InstallGuideSheet.vue'
@@ -301,7 +320,7 @@ const props = defineProps({
   isDesktop: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['remove-item', 'navigate-to-webdav'])
+const emit = defineEmits(['remove-item', 'navigate-to-webdav', 'navigate-to-github'])
 const appStore = useAppStore()
 
 // Pause state
@@ -473,6 +492,80 @@ const watchedUploadNames = new Map()
 let webdavPollTimer = null
 let webdavStateVersion = 0
 
+// Community delisted archive status & direct contribution from Queue
+const remoteDelistedIds = ref(new Set())
+const inReviewIds = ref(new Set())
+const githubTokenConfigured = computed(() => appStore.githubTokenStatus.configured)
+
+const {
+  contributingAppId,
+  publishDialog,
+  prepareCandidateContribution,
+  doPublish
+} = useArchivePublish({ githubTokenConfigured, remoteDelistedIds })
+
+const loadCommunityStatus = async () => {
+  try {
+    const [indexRes, contribRes] = await Promise.allSettled([
+      apiFetch(`${API_BASE}/community/delisted-index`),
+      apiFetch(`${API_BASE}/community/contributing-ids`)
+    ])
+    if (indexRes.status === 'fulfilled' && indexRes.value.response.ok && indexRes.value.data?.ok) {
+      const list = normalizeDelistedPayload(indexRes.value.data.data)
+      remoteDelistedIds.value = new Set(list.map(a => String(a?.id || '')).filter(Boolean))
+    }
+    if (contribRes.status === 'fulfilled' && contribRes.value.response.ok && contribRes.value.data?.ok) {
+      const inReview = contribRes.value.data.data?.in_review || []
+      inReviewIds.value = new Set(inReview.map(id => String(id)).filter(Boolean))
+    }
+  } catch {}
+}
+
+const getArtifactCommunityStatus = (item) => {
+  const id = String(item?.appId || '')
+  if (!id || !/^\d+$/.test(id)) return ''
+  if (remoteDelistedIds.value.has(id)) return 'archived'
+  if (inReviewIds.value.has(id)) return 'in_review'
+  return ''
+}
+
+const canContributeArtifact = (item) => {
+  if (!item?.delisted) return false
+  const id = String(item?.appId || '')
+  if (!/^\d+$/.test(id)) return false
+  return !getArtifactCommunityStatus(item)
+}
+
+const handleContributeArtifact = async (item) => {
+  if (!item?.appId) return
+  await appStore.loadGithubTokenStatus().catch(() => {})
+  if (!githubTokenConfigured.value) {
+    Toast.show({
+      message: '请先配置 GitHub PAT 后再发起社区贡献 PR',
+      type: 'info',
+      duration: 4500,
+      action: {
+        label: '去配置',
+        onClick: () => emit('navigate-to-github')
+      }
+    })
+    return
+  }
+  await prepareCandidateContribution({
+    id: String(item.appId),
+    archive_key: String(item.appId),
+    name: item.appName || `App ID: ${item.appId}`,
+    icon_url: item.artworkUrl || ''
+  })
+}
+
+const handlePublishCommunity = async () => {
+  await doPublish()
+  if (publishDialog.result?.ok) {
+    await loadCommunityStatus()
+  }
+}
+
 const hasActiveWebdavUploads = computed(() =>
   Object.values(webdavUploads.value).some(st => st?.status === 'uploading')
 )
@@ -510,9 +603,17 @@ const syncWebdavUploadMap = (incoming) => {
   const { nextUploads, hasActive, events } = reconcileWebdavUploadsSnapshot(incoming, watchedUploadNames)
   webdavUploads.value = nextUploads
   for (const event of events) {
-    if (event.type === 'completed') Toast.success(`「${event.appName}」已上传到 WebDAV`)
-    else if (event.type === 'failed') Toast.error(`「${event.appName}」WebDAV 上传失败：${event.state?.error || '未知错误'}`)
-    else if (event.type === 'interrupted') Toast.warning(`「${event.appName}」WebDAV 上传已中断，请重试`)
+    if (event.type === 'completed') {
+      Toast[event.state?.skipped ? 'info' : 'success'](
+        event.state?.skipped
+          ? `「${event.appName}」远端已存在同版本备份，已快速跳过`
+          : `「${event.appName}」已上传到 WebDAV`
+      )
+    } else if (event.type === 'failed') {
+      Toast.error(`「${event.appName}」WebDAV 上传失败：${event.state?.error || '未知错误'}`)
+    } else if (event.type === 'interrupted') {
+      Toast.warning(`「${event.appName}」WebDAV 上传已中断，请重试`)
+    }
   }
   if (!hasActive) stopWebdavPolling()
 }
@@ -560,14 +661,21 @@ const triggerSingleWebdavUpload = async (item) => {
   if (payload.upload) {
     webdavUploads.value = { ...webdavUploads.value, [targetId]: payload.upload }
   }
-  watchedUploadNames.set(targetId, item.appName || item.fileName || 'IPA')
-  ensureWebdavPolling()
+  if (payload.upload?.status === 'uploading') {
+    watchedUploadNames.set(targetId, item.appName || item.fileName || 'IPA')
+    ensureWebdavPolling()
+  }
   return payload
 }
 
 const uploadArtifactToWebdav = async (item) => {
   if (!item?.id) return
+  const name = item.appName || item.fileName || '该应用'
   if (webdavUploads.value[item.id]?.status === 'uploading') return
+  if (isArtifactSynced(item)) {
+    Toast.info(`「${name}」该版本已备份到 WebDAV，无需重复上传`)
+    return
+  }
   if (!webdavConfigured.value) {
     const configured = await loadWebdavConfig()
     if (!configured) {
@@ -577,8 +685,13 @@ const uploadArtifactToWebdav = async (item) => {
   }
   try {
     const payload = await triggerSingleWebdavUpload(item)
-    const name = item.appName || item.fileName || '该应用'
-    Toast.info(payload.alreadyUploading ? `「${name}」正在上传到 WebDAV` : `已开始上传「${name}」到 WebDAV`)
+    if (payload.alreadyBackedUp || payload.skipped) {
+      Toast.info(`「${name}」远端已存在同版本备份，已快速跳过`)
+    } else if (payload.alreadyUploading) {
+      Toast.info(`「${name}」正在上传到 WebDAV`)
+    } else {
+      Toast.info(`已开始上传「${name}」到 WebDAV`)
+    }
   } catch (error) {
     Toast.error(error?.message || '触发 WebDAV 上传失败')
   }
@@ -610,21 +723,31 @@ const uploadAllToWebdav = async () => {
 
   uploadingAllWebdav.value = true
   let startedCount = 0
+  let skippedCount = 0
   let failedCount = 0
   let firstError = ''
   try {
     for (const item of targets) {
       try {
-        await triggerSingleWebdavUpload(item)
-        startedCount += 1
+        const payload = await triggerSingleWebdavUpload(item)
+        if (payload.alreadyBackedUp || payload.skipped) skippedCount += 1
+        else startedCount += 1
       } catch (error) {
         failedCount += 1
         if (!firstError) firstError = error?.message || '触发失败'
       }
     }
-    if (startedCount > 0 && failedCount === 0) Toast.info(`已开始备份 ${startedCount} 个安装包到 WebDAV`)
-    else if (startedCount > 0) Toast.warning(`已开始备份 ${startedCount} 个，${failedCount} 个失败：${firstError}`)
-    else if (failedCount > 0) Toast.error(firstError || '批量备份失败')
+    if (failedCount === 0 && startedCount > 0 && skippedCount > 0) {
+      Toast.info(`已开始备份 ${startedCount} 个，快速跳过 ${skippedCount} 个同版本备份`)
+    } else if (failedCount === 0 && startedCount > 0) {
+      Toast.info(`已开始备份 ${startedCount} 个安装包到 WebDAV`)
+    } else if (failedCount === 0 && skippedCount > 0) {
+      Toast.info(`远端已存在 ${skippedCount} 个同版本备份，已全部快速跳过`)
+    } else if (startedCount > 0 || skippedCount > 0) {
+      Toast.warning(`已处理 ${startedCount + skippedCount} 个，${failedCount} 个失败：${firstError}`)
+    } else if (failedCount > 0) {
+      Toast.error(firstError || '批量备份失败')
+    }
   } finally {
     uploadingAllWebdav.value = false
   }
@@ -720,9 +843,28 @@ const clearAllArtifacts = async () => {
 // Desktop Multi-select Batch Actions
 const batchUploadSelected = async () => {
   const targets = artifacts.value.filter(i => selectedIds.has(i.id))
-  for (const item of targets) {
-    await uploadArtifactToWebdav(item)
+  const pending = targets.filter(i => !isArtifactSynced(i) && webdavUploads.value[i.id]?.status !== 'uploading')
+  const preSkipped = targets.length - pending.length
+  if (pending.length === 0) {
+    Toast.info(preSkipped > 0 ? `所选 ${preSkipped} 个版本均已备份，无需重复上传` : '没有可备份的安装包')
+    selectedIds.clear()
+    selectMode.value = false
+    return
   }
+  let started = 0
+  let skipped = preSkipped
+  for (const item of pending) {
+    try {
+      const payload = await triggerSingleWebdavUpload(item)
+      if (payload.alreadyBackedUp || payload.skipped) skipped += 1
+      else started += 1
+    } catch (error) {
+      Toast.error(`「${item.appName || item.fileName}」备份失败：${error?.message || '未知错误'}`)
+    }
+  }
+  if (started > 0 && skipped > 0) Toast.info(`已开始备份 ${started} 个，跳过 ${skipped} 个已备份版本`)
+  else if (started > 0) Toast.info(`已开始备份 ${started} 个安装包到 WebDAV`)
+  else if (skipped > 0) Toast.info(`所选 ${skipped} 个版本均已备份，已快速跳过`)
   selectedIds.clear()
   selectMode.value = false
 }
@@ -768,8 +910,17 @@ const actionSheetActions = computed(() => {
   if (it.installUrl) {
     list.push({ id: 'copy-install', label: '复制安装链接' })
   }
+  if (canContributeArtifact(it)) {
+    list.push({ id: 'contribute', label: '贡献到社区归档 (PR)' })
+  }
   if (webdavConfigured.value) {
-    list.push({ id: 'webdav', label: isArtifactSynced(it) ? '重新上传到 WebDAV' : '备份到 WebDAV' })
+    if (isArtifactSynced(it)) {
+      list.push({ id: 'webdav', label: '已备份到 WebDAV', disabled: true })
+    } else if (webdavUploads.value[it.id]?.status === 'uploading') {
+      list.push({ id: 'webdav', label: '正在备份到 WebDAV…', disabled: true })
+    } else {
+      list.push({ id: 'webdav', label: '备份到 WebDAV' })
+    }
   }
   list.push({ id: 'delete', label: '删除本地 IPA', destructive: true })
   return list
@@ -793,6 +944,8 @@ const handleActionSheetSelect = async (act) => {
     } catch {
       Toast.info(url)
     }
+  } else if (act.id === 'contribute') {
+    handleContributeArtifact(item)
   } else if (act.id === 'webdav') {
     uploadArtifactToWebdav(item)
   } else if (act.id === 'delete') {
@@ -849,12 +1002,15 @@ watch(webdavConfigured, (configured) => {
 
 const refreshQueue = () => Promise.allSettled([
   loadArtifacts(),
+  loadCommunityStatus(),
   fetchBatchTasks()
 ])
 
 onMounted(() => {
   loadArtifacts()
   loadWebdavConfig()
+  loadCommunityStatus()
+  appStore.loadGithubTokenStatus().catch(() => {})
   fetchBatchTasks().catch(() => {})
   syncPolling(props.queue)
 })
@@ -862,6 +1018,8 @@ onMounted(() => {
 onActivated(() => {
   loadArtifacts()
   loadWebdavConfig()
+  loadCommunityStatus()
+  appStore.loadGithubTokenStatus().catch(() => {})
   fetchBatchTasks().catch(() => {})
 })
 

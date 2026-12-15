@@ -52,3 +52,18 @@ test('unwatched stale uploading entries are also dropped when absent from server
   assert.equal(hasActive, false)
   assert.deepEqual(events, [])
 })
+
+test('reconcile preserves skipped flag on completed fast-skipped backup events', () => {
+  const watched = new Map([['art-skip', 'iSH']])
+  const { nextUploads, hasActive, events } = reconcileWebdavUploadsSnapshot(
+    { 'art-skip': { status: 'completed', progress: 100, skipped: true } },
+    watched
+  )
+
+  assert.equal(hasActive, false)
+  assert.equal(watched.size, 0)
+  assert.equal(nextUploads['art-skip'].skipped, true)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'completed')
+  assert.equal(events[0].state.skipped, true)
+})
