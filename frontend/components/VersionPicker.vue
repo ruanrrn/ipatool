@@ -18,9 +18,9 @@
       v-else-if="versionsFetched"
       class="vp-content"
     >
-      <!-- Search filter (auto-appears when > 12 versions) -->
+      <!-- Search filter (auto-appears when > 12 versions or while a filter query is active) -->
       <div
-        v-if="versions.length > 12"
+        v-if="versions.length > 12 || versionFilter.trim()"
         class="vp-search-wrap"
       >
         <input

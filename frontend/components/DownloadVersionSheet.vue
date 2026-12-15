@@ -68,7 +68,7 @@
               class="vs-pill"
             >{{ accountRegionLabel }}</span>
             <button
-              v-if="archivedVersionCount > 0"
+              v-if="archivedVersionCount > 0 || filterStarOnly"
               type="button"
               class="vs-pill vs-pill--btn"
               :class="{ 'is-active': filterStarOnly }"
@@ -230,7 +230,7 @@
                     class="vs-pill"
                   >{{ accountRegionLabel }}</span>
                   <button
-                    v-if="archivedVersionCount > 0"
+                    v-if="archivedVersionCount > 0 || filterStarOnly"
                     type="button"
                     class="vs-pill vs-pill--btn"
                     :class="{ 'is-active': filterStarOnly }"
@@ -404,6 +404,12 @@ const archivedVersionCount = computed(() =>
 
 watch(() => props.app?.trackId, () => {
   filterStarOnly.value = false
+})
+
+watch(archivedVersionCount, (count) => {
+  if (count === 0) {
+    filterStarOnly.value = false
+  }
 })
 
 async function copyBundleId() {

@@ -827,6 +827,26 @@ watch(
   { immediate: true }
 )
 
+watch(() => props.isDesktop, (desktop) => {
+  if (!desktop) {
+    selectMode.value = false
+    selectedIds.clear()
+  }
+})
+
+watch(() => artifacts.value.length, (len) => {
+  if (len === 0) {
+    selectMode.value = false
+    selectedIds.clear()
+  }
+})
+
+watch(webdavConfigured, (configured) => {
+  if (!configured) {
+    webdavFilter.value = 'all'
+  }
+})
+
 const refreshQueue = () => Promise.allSettled([
   loadArtifacts(),
   fetchBatchTasks()
