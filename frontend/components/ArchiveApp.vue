@@ -3,9 +3,19 @@
     <!-- Frosted Top Nav & 3-Segment Control -->
     <div class="archive-nav">
       <div class="archive-nav__inner">
-        <h1 class="archive-title">
-          收藏
-        </h1>
+        <div class="archive-nav__row">
+          <h1 class="archive-title">
+            收藏
+          </h1>
+          <button
+            type="button"
+            class="archive-refresh-btn"
+            :disabled="favoritesLoading || delistedLoading || localCandidatesLoading"
+            @click="refreshArchiveView"
+          >
+            {{ favoritesLoading || delistedLoading || localCandidatesLoading ? '刷新中…' : '刷新' }}
+          </button>
+        </div>
         <div class="aplus-seg">
           <button
             type="button"
@@ -74,9 +84,22 @@
                 />
                 <span class="arch-group__name">{{ group.name }}</span>
                 <span
+                  v-if="group.delisted"
+                  class="arch-badge arch-badge--delisted"
+                >已下架</span>
+                <span
                   v-if="group.region_label"
                   class="arch-group__region"
                 >{{ group.region_label }}</span>
+                <button
+                  v-if="canContributeFavoriteGroup(group)"
+                  type="button"
+                  class="arch-group__contribute"
+                  :disabled="contributingAppId === group.appId"
+                  @click="handleContributeGroup(group)"
+                >
+                  {{ contributingAppId === group.appId ? '准备中…' : '贡献' }}
+                </button>
               </header>
 
               <div class="aplus-group">
@@ -218,8 +241,9 @@
                 class="comm-row__ico"
               />
               <div class="comm-row__body">
-                <div class="comm-row__name">
-                  {{ app.name }}
+                <div class="comm-row__name-wrap">
+                  <span class="comm-row__name">{{ app.name }}</span>
+                  <span class="arch-badge arch-badge--delisted">已下架</span>
                 </div>
                 <div class="comm-row__meta">
                   {{ app.artist_name || '社区归档' }} · {{ (app.versions || []).length || 1 }} 个归档版本
@@ -237,28 +261,8 @@
           </div>
         </div>
 
-        <!-- Tab 3: Local Delisted Candidates & GitHub PR Contribution -->
+        <!-- Tab 3: Local Delisted Candidates & Community Contribution -->
         <div v-show="activeTab === 'candidates'">
-          <!-- Missing GitHub PAT Empty/Guide Card (Opus 5.5 §5.4) -->
-          <div
-            v-if="!githubTokenConfigured"
-            class="aplus-group pat-banner"
-          >
-            <div class="pat-banner__title">
-              连接 GitHub 以贡献下架归档
-            </div>
-            <p class="pat-banner__desc">
-              检测到本地有 {{ localCandidates.length }} 个商店未收录候选。配置 GitHub PAT 后可预览元数据 Diff 并一键发起 PR。
-            </p>
-            <button
-              type="button"
-              class="pat-banner__btn"
-              @click="emit('navigate-to-github')"
-            >
-              去配置 GitHub PAT →
-            </button>
-          </div>
-
           <div
             v-if="localCandidatesLoading && localCandidates.length === 0"
             class="archive-loading"
@@ -297,20 +301,21 @@
                 class="comm-row__ico"
               />
               <div class="comm-row__body">
-                <div class="comm-row__name">
-                  {{ app.name }}
+                <div class="comm-row__name-wrap">
+                  <span class="comm-row__name">{{ app.name }}</span>
+                  <span class="arch-badge arch-badge--delisted">已下架</span>
                 </div>
                 <div class="comm-row__meta font-mono">
-                  {{ app.bundle_id || `App ID ${app.id}` }} · 可提交 PR
+                  {{ (app.versions || []).length || 1 }} 个版本 · {{ app.bundle_id || `App ID ${app.id}` }}
                 </div>
               </div>
               <button
                 type="button"
                 class="arch-get-btn arch-get-btn--primary"
-                :disabled="!githubTokenConfigured || contributingAppId === (app.archive_key || app.id)"
-                @click="prepareCandidateContribution(app)"
+                :disabled="contributingAppId === (app.archive_key || app.id)"
+                @click="handleCandidateContribute(app)"
               >
-                {{ contributingAppId === (app.archive_key || app.id) ? '准备中…' : '发起 PR' }}
+                {{ contributingAppId === (app.archive_key || app.id) ? '准备中…' : '贡献' }}
               </button>
             </div>
           </div>
@@ -332,11 +337,19 @@
       v-model:visible="publishDialog.visible"
       v-model:notes="publishDialog.notes"
       :app-name="publishDialog.appName"
+      :repo-slug="publishDialog.repoSlug"
+      :version-count="publishDialog.versionCount"
       :preview-json="publishDialog.previewJson"
+      :icon-data-url="publishDialog.iconDataUrl"
+      :has-downloadable-icon="publishDialog.hasDownloadableIcon"
+      :github-token-configured="publishDialog.tokenConfigured || githubTokenConfigured"
       :warnings="publishDialog.warnings"
       :loading="publishDialog.loading"
       :result="publishDialog.result"
-      @publish="doPublish"
+      @open-issue="openGithubIssue"
+      @copy-payload="copyIssuePayload"
+      @download-icon="downloadIconPng"
+      @publish="handlePublishAndRefresh"
     />
   </div>
 </template>
@@ -357,7 +370,7 @@ import { useArchiveDownload } from '../composables/useArchiveDownload.js'
 import { useArchivePublish } from '../composables/useArchivePublish.js'
 import { useArchiveVersions } from '../composables/useArchiveVersions.js'
 
-const emit = defineEmits(['navigate-to-github'])
+defineEmits(['navigate-to-github'])
 const appStore = useAppStore()
 
 const activeTab = computed({
@@ -393,6 +406,7 @@ const {
   delistedApps,
   localCandidates,
   remoteDelistedIds,
+  inReviewIds,
   favoritesLoading,
   delistedLoading,
   localCandidatesLoading,
@@ -413,6 +427,7 @@ const groupedFavorites = computed(() => {
         name: item.name,
         icon_url: item.icon_url,
         region_label: item.region_label,
+        delisted: Boolean(item.delisted || remoteDelistedIds.value.has(appId)),
         versions: []
       })
     }
@@ -423,6 +438,9 @@ const groupedFavorites = computed(() => {
   }
   return [...map.values()]
 })
+
+const canContributeFavoriteGroup = (group) =>
+  Boolean(group?.delisted && /^\d+$/.test(String(group.appId || '')) && !remoteDelistedIds.value.has(group.appId) && !inReviewIds.value.has(group.appId))
 
 const versionSelectSheet = reactive({
   visible: false,
@@ -500,8 +518,31 @@ const {
   contributingAppId,
   publishDialog,
   prepareCandidateContribution,
+  openGithubIssue,
+  copyIssuePayload,
+  downloadIconPng,
   doPublish
 } = useArchivePublish({ githubTokenConfigured, remoteDelistedIds })
+
+const handleCandidateContribute = (app) => {
+  prepareCandidateContribution(app)
+}
+
+const handleContributeGroup = (group) => {
+  handleCandidateContribute({
+    id: group.appId,
+    archive_key: group.appId,
+    name: group.name,
+    icon_url: group.icon_url
+  })
+}
+
+const handlePublishAndRefresh = async () => {
+  await doPublish()
+  if (publishDialog.result?.ok) {
+    await refreshAll()
+  }
+}
 
 // Frameless inline note & swipe handlers (Opus 5.5 spec)
 const toggleRowSwipe = (key) => {
@@ -635,12 +676,34 @@ onActivated(refreshArchiveView)
   gap: 10px;
 }
 
+.archive-nav__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .archive-title {
   font-size: 28px;
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.15;
   color: var(--label-1);
+}
+
+.archive-refresh-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent-ink);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 4px 2px;
+}
+
+.archive-refresh-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .archive-scroll {
@@ -660,39 +723,23 @@ onActivated(refreshArchiveView)
   padding: 40px 0;
 }
 
-.archive-empty-card,
-.pat-banner {
+.archive-empty-card {
   padding: 24px 18px;
   text-align: center;
   margin-bottom: 16px;
 }
 
-.archive-empty-card__title,
-.pat-banner__title {
+.archive-empty-card__title {
   font-size: 15.5px;
   font-weight: 600;
   color: var(--label-1);
 }
 
-.archive-empty-card__desc,
-.pat-banner__desc {
+.archive-empty-card__desc {
   font-size: 13px;
   color: var(--label-2);
   margin-top: 6px;
   line-height: 1.5;
-}
-
-.pat-banner__btn {
-  margin-top: 14px;
-  height: 38px;
-  padding: 0 18px;
-  border: none;
-  border-radius: var(--r-pill);
-  background: var(--accent);
-  color: var(--on-accent);
-  font-size: 13.5px;
-  font-weight: 600;
-  cursor: pointer;
 }
 
 /* Opus 5.5 Outside Group Head */
@@ -723,6 +770,48 @@ onActivated(refreshArchiveView)
 .arch-group__region {
   font-size: 12px;
   color: var(--label-3);
+}
+
+.arch-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.arch-badge--delisted {
+  background: var(--warning-tint);
+  color: var(--warning-ink);
+}
+
+.arch-group__contribute {
+  margin-left: auto;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  border: none;
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.arch-group__contribute:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.comm-row__name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .arch-list {

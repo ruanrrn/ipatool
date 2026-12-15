@@ -377,6 +377,8 @@ impl DownloadManager {
                             install_method: None,
                             inspection_json: None,
                             delisted: None,
+                            webdav_remote_url: None,
+                            webdav_uploaded_at: None,
                             created_at: None,
                         };
                         db.lock().unwrap().add_download_record(&record)?;

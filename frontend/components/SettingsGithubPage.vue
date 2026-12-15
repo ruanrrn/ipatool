@@ -21,7 +21,22 @@
     <div class="subpage-body">
       <div class="subpage-inner">
         <div class="aplus-section-title">
-          Personal Access Token
+          免配置社区贡献（推荐）
+        </div>
+        <div class="aplus-group gh-card gh-card--spaced">
+          <div class="gh-row">
+            <div class="gh-status-line">
+              <span class="gh-label">GitHub Issue 自动转 PR</span>
+              <span class="gh-badge is-ok">默认已启用</span>
+            </div>
+            <p class="gh-desc">
+              所有用户无需配置 PAT，即可在「队列 / 收藏 / 待贡献」点击「贡献」按钮预填元数据并跳转 GitHub 提交 Issue；仓库机器人会自动校验下架状态并创建 PR。
+            </p>
+          </div>
+        </div>
+
+        <div class="aplus-section-title">
+          Personal Access Token（可选高级配置）
         </div>
         <div class="aplus-group gh-card">
           <div class="gh-row">
@@ -31,11 +46,11 @@
                 class="gh-badge"
                 :class="configured ? 'is-ok' : 'is-empty'"
               >
-                {{ configured ? (username ? `已连接 @${username}` : '已配置') : '未配置' }}
+                {{ configured ? (username ? `已连接 @${username}` : '已配置') : '未配置（可选）' }}
               </span>
             </div>
             <p class="gh-desc">
-              用于将本地检出的下架候选一键发起 PR 贡献至官方 ipa-archive 仓库。PAT 仅加密存储于后端，前端不回显明文。
+              仅用于有仓库写权限的维护者在应用内直提 PR。如使用 Fine-Grained PAT，请仅对 ruanrrn/ipa-archive 仓库开启 Contents (Read and write) 与 Pull requests (Read and write) 权限。PAT 仅加密存储于后端，前端不回显明文。
             </p>
             <div
               v-if="configured && (maskedToken || updatedAt)"
@@ -220,6 +235,10 @@ onMounted(() => {
 .subpage-inner {
   max-width: 640px;
   margin: 0 auto;
+}
+
+.gh-card--spaced {
+  margin-bottom: 18px;
 }
 
 .gh-row {

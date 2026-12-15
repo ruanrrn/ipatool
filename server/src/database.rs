@@ -105,6 +105,8 @@ pub struct DownloadRecord {
     pub install_method: Option<String>,
     pub inspection_json: Option<String>,
     pub delisted: Option<bool>,
+    pub webdav_remote_url: Option<String>,
+    pub webdav_uploaded_at: Option<String>,
     pub created_at: Option<String>,
 }
 
@@ -245,6 +247,9 @@ impl Database {
                 max_retries INTEGER DEFAULT 5,
                 download_speed REAL,
                 resume_position INTEGER DEFAULT 0,
+                delisted INTEGER,
+                webdav_remote_url TEXT,
+                webdav_uploaded_at TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
         ",
@@ -570,7 +575,27 @@ impl Database {
             .any(|(_, name, _, _, _, _)| name == "delisted");
         if !has_delisted {
             let _ = conn.execute(
-                "ALTER TABLE download_records ADD COLUMN delisted INTEGER DEFAULT 0",
+                "ALTER TABLE download_records ADD COLUMN delisted INTEGER",
+                [],
+            );
+        }
+
+        let has_webdav_remote_url = table_info
+            .iter()
+            .any(|(_, name, _, _, _, _)| name == "webdav_remote_url");
+        if !has_webdav_remote_url {
+            let _ = conn.execute(
+                "ALTER TABLE download_records ADD COLUMN webdav_remote_url TEXT",
+                [],
+            );
+        }
+
+        let has_webdav_uploaded_at = table_info
+            .iter()
+            .any(|(_, name, _, _, _, _)| name == "webdav_uploaded_at");
+        if !has_webdav_uploaded_at {
+            let _ = conn.execute(
+                "ALTER TABLE download_records ADD COLUMN webdav_uploaded_at TEXT",
                 [],
             );
         }
@@ -1318,7 +1343,9 @@ impl Database {
                  account_email = ?, account_region = ?, status = ?, file_size = ?, file_path = ?,
                  install_url = ?, artwork_url = ?, artist_name = ?, progress = ?, error = ?,
                  package_kind = ?, ota_installable = ?, install_method = ?, inspection_json = ?,
-                 delisted = ?,
+                 delisted = COALESCE(?, delisted),
+                 webdav_remote_url = COALESCE(?, webdav_remote_url),
+                 webdav_uploaded_at = COALESCE(?, webdav_uploaded_at),
                  download_date = COALESCE(?, download_date)
                  WHERE id = ?",
                 params![
@@ -1345,6 +1372,8 @@ impl Database {
                     record.install_method,
                     record.inspection_json,
                     record.delisted.map(|value| if value { 1i64 } else { 0i64 }),
+                    record.webdav_remote_url,
+                    record.webdav_uploaded_at,
                     record.download_date,
                     existing_id,
                 ],
@@ -1354,8 +1383,8 @@ impl Database {
 
         conn.execute(
             "INSERT INTO download_records 
-             (job_id, app_version_id, app_name, app_id, bundle_id, version, account_email, account_region, status, file_size, file_path, install_url, artwork_url, artist_name, progress, error, package_kind, ota_installable, install_method, inspection_json, delisted, download_date) 
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))",
+             (job_id, app_version_id, app_name, app_id, bundle_id, version, account_email, account_region, status, file_size, file_path, install_url, artwork_url, artist_name, progress, error, package_kind, ota_installable, install_method, inspection_json, delisted, webdav_remote_url, webdav_uploaded_at, download_date) 
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))",
             params![
                 record.job_id,
                 record.app_version_id,
@@ -1378,6 +1407,8 @@ impl Database {
                 record.install_method,
                 record.inspection_json,
                 record.delisted.map(|value| if value { 1i64 } else { 0i64 }),
+                record.webdav_remote_url,
+                record.webdav_uploaded_at,
                 record.download_date,
             ],
         )?;
@@ -1417,45 +1448,49 @@ impl Database {
         Ok(None)
     }
 
+    fn map_download_record_row(row: &rusqlite::Row<'_>) -> Result<DownloadRecord> {
+        Ok(DownloadRecord {
+            id: row.get(0)?,
+            job_id: row.get(1)?,
+            app_version_id: row.get(2)?,
+            app_name: row.get(3)?,
+            app_id: row.get(4)?,
+            bundle_id: row.get(5)?,
+            version: row.get(6)?,
+            account_email: row.get(7)?,
+            account_region: row.get(8)?,
+            download_date: row.get(9)?,
+            status: row.get(10)?,
+            file_size: row.get(11)?,
+            file_path: row.get(12)?,
+            install_url: row.get(13)?,
+            artwork_url: row.get(14)?,
+            artist_name: row.get(15)?,
+            progress: row.get(16)?,
+            error: row.get(17)?,
+            package_kind: row.get(18)?,
+            ota_installable: row.get::<_, Option<i64>>(19)?.map(|value| value != 0),
+            install_method: row.get(20)?,
+            inspection_json: row.get(21)?,
+            delisted: row.get::<_, Option<i64>>(22)?.map(|value| value != 0),
+            webdav_remote_url: row.get(23)?,
+            webdav_uploaded_at: row.get(24)?,
+            created_at: row.get(25)?,
+        })
+    }
+
     pub fn get_all_download_records(&self) -> Result<Vec<DownloadRecord>> {
         let conn = self.connection.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, job_id, app_version_id, app_name, app_id, bundle_id, version, account_email, account_region,
                     download_date, status, file_size, file_path, install_url, artwork_url,
                     artist_name, progress, error, package_kind, ota_installable,
-                    install_method, inspection_json, delisted, created_at
+                    install_method, inspection_json, delisted, webdav_remote_url, webdav_uploaded_at, created_at
              FROM download_records
              ORDER BY download_date DESC, id DESC",
         )?;
         let records = stmt
-            .query_map([], |row| {
-                Ok(DownloadRecord {
-                    id: row.get(0)?,
-                    job_id: row.get(1)?,
-                    app_version_id: row.get(2)?,
-                    app_name: row.get(3)?,
-                    app_id: row.get(4)?,
-                    bundle_id: row.get(5)?,
-                    version: row.get(6)?,
-                    account_email: row.get(7)?,
-                    account_region: row.get(8)?,
-                    download_date: row.get(9)?,
-                    status: row.get(10)?,
-                    file_size: row.get(11)?,
-                    file_path: row.get(12)?,
-                    install_url: row.get(13)?,
-                    artwork_url: row.get(14)?,
-                    artist_name: row.get(15)?,
-                    progress: row.get(16)?,
-                    error: row.get(17)?,
-                    package_kind: row.get(18)?,
-                    ota_installable: row.get::<_, Option<i64>>(19)?.map(|value| value != 0),
-                    install_method: row.get(20)?,
-                    inspection_json: row.get(21)?,
-                    delisted: row.get::<_, Option<i64>>(22)?.map(|value| value != 0),
-                    created_at: row.get(23)?,
-                })
-            })?
+            .query_map([], Self::map_download_record_row)?
             .filter_map(|r| r.ok())
             .collect();
         Ok(records)
@@ -1467,38 +1502,11 @@ impl Database {
             "SELECT id, job_id, app_version_id, app_name, app_id, bundle_id, version, account_email, account_region,
                     download_date, status, file_size, file_path, install_url, artwork_url,
                     artist_name, progress, error, package_kind, ota_installable,
-                    install_method, inspection_json, delisted, created_at
+                    install_method, inspection_json, delisted, webdav_remote_url, webdav_uploaded_at, created_at
              FROM download_records
              WHERE id = ? LIMIT 1",
             params![id],
-            |row| {
-                Ok(DownloadRecord {
-                    id: row.get(0)?,
-                    job_id: row.get(1)?,
-                    app_version_id: row.get(2)?,
-                    app_name: row.get(3)?,
-                    app_id: row.get(4)?,
-                    bundle_id: row.get(5)?,
-                    version: row.get(6)?,
-                    account_email: row.get(7)?,
-                    account_region: row.get(8)?,
-                    download_date: row.get(9)?,
-                    status: row.get(10)?,
-                    file_size: row.get(11)?,
-                    file_path: row.get(12)?,
-                    install_url: row.get(13)?,
-                    artwork_url: row.get(14)?,
-                    artist_name: row.get(15)?,
-                    progress: row.get(16)?,
-                    error: row.get(17)?,
-                    package_kind: row.get(18)?,
-                    ota_installable: row.get::<_, Option<i64>>(19)?.map(|value| value != 0),
-                    install_method: row.get(20)?,
-                    inspection_json: row.get(21)?,
-                    delisted: row.get::<_, Option<i64>>(22)?.map(|value| value != 0),
-                    created_at: row.get(23)?,
-                })
-            },
+            Self::map_download_record_row,
         )
         .optional()
     }
@@ -1509,40 +1517,13 @@ impl Database {
             "SELECT id, job_id, app_version_id, app_name, app_id, bundle_id, version, account_email, account_region,
                     download_date, status, file_size, file_path, install_url, artwork_url,
                     artist_name, progress, error, package_kind, ota_installable,
-                    install_method, inspection_json, delisted, created_at
+                    install_method, inspection_json, delisted, webdav_remote_url, webdav_uploaded_at, created_at
              FROM download_records
              WHERE job_id = ?
              ORDER BY id DESC
              LIMIT 1",
             params![job_id],
-            |row| {
-                Ok(DownloadRecord {
-                    id: row.get(0)?,
-                    job_id: row.get(1)?,
-                    app_version_id: row.get(2)?,
-                    app_name: row.get(3)?,
-                    app_id: row.get(4)?,
-                    bundle_id: row.get(5)?,
-                    version: row.get(6)?,
-                    account_email: row.get(7)?,
-                    account_region: row.get(8)?,
-                    download_date: row.get(9)?,
-                    status: row.get(10)?,
-                    file_size: row.get(11)?,
-                    file_path: row.get(12)?,
-                    install_url: row.get(13)?,
-                    artwork_url: row.get(14)?,
-                    artist_name: row.get(15)?,
-                    progress: row.get(16)?,
-                    error: row.get(17)?,
-                    package_kind: row.get(18)?,
-                    ota_installable: row.get::<_, Option<i64>>(19)?.map(|value| value != 0),
-                    install_method: row.get(20)?,
-                    inspection_json: row.get(21)?,
-                    delisted: row.get::<_, Option<i64>>(22)?.map(|value| value != 0),
-                    created_at: row.get(23)?,
-                })
-            },
+            Self::map_download_record_row,
         )
         .optional()
     }
@@ -1556,39 +1537,12 @@ impl Database {
             "SELECT id, job_id, app_version_id, app_name, app_id, bundle_id, version, account_email, account_region,
                     download_date, status, file_size, file_path, install_url, artwork_url,
                     artist_name, progress, error, package_kind, ota_installable,
-                    install_method, inspection_json, delisted, created_at
+                    install_method, inspection_json, delisted, webdav_remote_url, webdav_uploaded_at, created_at
              FROM download_records
              WHERE file_path = ?
              ORDER BY id DESC LIMIT 1",
             params![file_path],
-            |row| {
-                Ok(DownloadRecord {
-                    id: row.get(0)?,
-                    job_id: row.get(1)?,
-                    app_version_id: row.get(2)?,
-                    app_name: row.get(3)?,
-                    app_id: row.get(4)?,
-                    bundle_id: row.get(5)?,
-                    version: row.get(6)?,
-                    account_email: row.get(7)?,
-                    account_region: row.get(8)?,
-                    download_date: row.get(9)?,
-                    status: row.get(10)?,
-                    file_size: row.get(11)?,
-                    file_path: row.get(12)?,
-                    install_url: row.get(13)?,
-                    artwork_url: row.get(14)?,
-                    artist_name: row.get(15)?,
-                    progress: row.get(16)?,
-                    error: row.get(17)?,
-                    package_kind: row.get(18)?,
-                    ota_installable: row.get::<_, Option<i64>>(19)?.map(|value| value != 0),
-                    install_method: row.get(20)?,
-                    inspection_json: row.get(21)?,
-                    delisted: row.get::<_, Option<i64>>(22)?.map(|value| value != 0),
-                    created_at: row.get(23)?,
-                })
-            },
+            Self::map_download_record_row,
         )
         .optional()
     }
@@ -1604,7 +1558,7 @@ impl Database {
             "SELECT id, job_id, app_version_id, app_name, app_id, bundle_id, version, account_email, account_region,
                     download_date, status, file_size, file_path, install_url, artwork_url,
                     artist_name, progress, error, package_kind, ota_installable,
-                    install_method, inspection_json, delisted, created_at
+                    install_method, inspection_json, delisted, webdav_remote_url, webdav_uploaded_at, created_at
              FROM download_records
              WHERE app_id = ?
                AND version = ?
@@ -1614,34 +1568,7 @@ impl Database {
              ORDER BY download_date DESC, id DESC
              LIMIT 1",
             params![app_id, version, account_email],
-            |row| {
-                Ok(DownloadRecord {
-                    id: row.get(0)?,
-                    job_id: row.get(1)?,
-                    app_version_id: row.get(2)?,
-                    app_name: row.get(3)?,
-                    app_id: row.get(4)?,
-                    bundle_id: row.get(5)?,
-                    version: row.get(6)?,
-                    account_email: row.get(7)?,
-                    account_region: row.get(8)?,
-                    download_date: row.get(9)?,
-                    status: row.get(10)?,
-                    file_size: row.get(11)?,
-                    file_path: row.get(12)?,
-                    install_url: row.get(13)?,
-                    artwork_url: row.get(14)?,
-                    artist_name: row.get(15)?,
-                    progress: row.get(16)?,
-                    error: row.get(17)?,
-                    package_kind: row.get(18)?,
-                    ota_installable: row.get::<_, Option<i64>>(19)?.map(|value| value != 0),
-                    install_method: row.get(20)?,
-                    inspection_json: row.get(21)?,
-                    delisted: row.get::<_, Option<i64>>(22)?.map(|value| value != 0),
-                    created_at: row.get(23)?,
-                })
-            },
+            Self::map_download_record_row,
         )
         .optional()
     }
@@ -1661,7 +1588,7 @@ impl Database {
              file_size = ?, file_path = ?, install_url = ?, artwork_url = ?, 
              artist_name = ?, progress = ?, error = ?,
              package_kind = ?, ota_installable = ?, install_method = ?, inspection_json = ?,
-             delisted = ?
+             delisted = ?, webdav_remote_url = ?, webdav_uploaded_at = ?
              WHERE id = ?",
             params![
                 updates.app_name,
@@ -1687,10 +1614,64 @@ impl Database {
                 updates
                     .delisted
                     .map(|value| if value { 1i64 } else { 0i64 }),
+                updates.webdav_remote_url,
+                updates.webdav_uploaded_at,
                 id,
             ],
         )?;
         Ok(())
+    }
+
+    pub fn mark_download_record_webdav_uploaded(
+        &self,
+        file_path: &str,
+        remote_url: &str,
+        uploaded_at: &str,
+    ) -> Result<()> {
+        let conn = self.connection.lock().unwrap();
+        conn.execute(
+            "UPDATE download_records
+             SET webdav_remote_url = ?, webdav_uploaded_at = ?
+             WHERE file_path = ?",
+            params![remote_url, uploaded_at, file_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_download_record_webdav_uploaded(&self, file_path: &str) -> Result<()> {
+        let conn = self.connection.lock().unwrap();
+        conn.execute(
+            "UPDATE download_records
+             SET webdav_remote_url = NULL, webdav_uploaded_at = NULL
+             WHERE file_path = ?",
+            params![file_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_download_record_webdav_uploaded_by_id(&self, id: i64) -> Result<()> {
+        let conn = self.connection.lock().unwrap();
+        conn.execute(
+            "UPDATE download_records
+             SET webdav_remote_url = NULL, webdav_uploaded_at = NULL
+             WHERE id = ?",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_records_delisted_by_app_id(
+        &self,
+        app_id: &str,
+        delisted: bool,
+    ) -> Result<usize> {
+        let conn = self.connection.lock().unwrap();
+        conn.execute(
+            "UPDATE download_records
+             SET delisted = ?
+             WHERE app_id = ? AND delisted IS NULL",
+            params![if delisted { 1i64 } else { 0i64 }, app_id],
+        )
     }
 
     pub fn update_download_record_delivery(
@@ -2118,6 +2099,8 @@ mod tests {
             install_method: Some("ota".to_string()),
             inspection_json: None,
             delisted: None,
+            webdav_remote_url: None,
+            webdav_uploaded_at: None,
             created_at: None,
         }
     }

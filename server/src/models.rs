@@ -52,6 +52,8 @@ pub struct DownloadUrlQuery {
     pub appVerId: Option<String>,
     #[serde(default)]
     pub autoPurchase: bool,
+    #[serde(default)]
+    pub delisted: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +99,8 @@ pub struct StartDownloadDirectRequest {
     pub artistName: Option<String>,
     #[serde(default)]
     pub autoPurchase: bool,
+    #[serde(default)]
+    pub delisted: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -215,6 +219,8 @@ pub struct WebDAVUploadStatus {
     pub remote_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
     pub updated_at: String,
 }
 
@@ -243,6 +249,7 @@ pub struct IpaArtifactView {
     pub ota_installable: bool,
     pub install_method: String,
     pub inspection: Option<IpaInspection>,
+    pub delisted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webdav_upload: Option<WebDAVUploadStatus>,
 }

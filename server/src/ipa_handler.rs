@@ -358,11 +358,31 @@ fn get_artwork_from_map(metadata: &serde_json::Map<String, Value>) -> String {
     url_60.or(url_512).or(url_100).unwrap_or("").to_string()
 }
 
+fn sanitize_filename_segment(raw: &str, collapse_underscores: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for c in raw.chars() {
+        let keep = c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
+        if keep {
+            let is_underscore = c == '_';
+            if collapse_underscores && is_underscore && prev_underscore {
+                continue;
+            }
+            out.push(c);
+            prev_underscore = is_underscore;
+        } else if !collapse_underscores || !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    out.trim_matches(|c| c == '_' || c == '.').to_string()
+}
+
 pub fn sanitize_ipa_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@') {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '@') {
                 c
             } else {
                 '_'
@@ -370,7 +390,8 @@ pub fn sanitize_ipa_filename(name: &str) -> String {
         })
         .collect();
 
-    if cleaned.is_empty() {
+    let cleaned = cleaned.trim_start_matches('.').to_string();
+    if cleaned.is_empty() || cleaned == "ipa" || cleaned == ".ipa" {
         return "download.ipa".to_string();
     }
 
@@ -379,34 +400,41 @@ pub fn sanitize_ipa_filename(name: &str) -> String {
         return cleaned;
     }
 
-    // 超长文件名处理：保留 ".ipa" 后缀和 @bundle_id 部分，截断中间
+    // 超长文件名处理：保留 ".ipa" 后缀和 @bundle_id 部分，截断前缀（按 UTF-8 字符边界）
     let extension = ".ipa";
-    let bundle_id_suffix = cleaned.rfind('@').map(|pos| &cleaned[pos..]);
-    let base_len = if let Some(suffix) = bundle_id_suffix {
-        cleaned.len() - suffix.len()
+    let has_ipa_ext = cleaned.ends_with(extension);
+    let suffix = if has_ipa_ext {
+        cleaned
+            .rfind('@')
+            .filter(|&pos| pos > 0)
+            .map(|pos| &cleaned[pos..])
+            .unwrap_or(extension)
     } else {
-        cleaned.len() - extension.len()
+        ""
     };
+    let prefix = &cleaned[..cleaned.len() - suffix.len()];
 
-    if base_len == 0 {
-        return format!("download_{}.ipa", hex::encode(&cleaned.as_bytes()[..8]));
+    if prefix.is_empty() {
+        let hash = hex::encode(&cleaned.as_bytes()[..cleaned.len().min(8)]);
+        return format!("download_{}.ipa", hash);
     }
 
-    let max_base_len = MAX_FILENAME_BYTES - extension.len();
-    if base_len > max_base_len {
-        let suffix = bundle_id_suffix.unwrap_or(extension);
-        let prefix_budget = max_base_len.saturating_sub(suffix.len());
-        if prefix_budget > 0 {
-            let mut end = prefix_budget.min(50);
-            while !cleaned.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!("{}...{}", &cleaned[..end], suffix)
+    let prefix_budget = MAX_FILENAME_BYTES.saturating_sub(suffix.len());
+    if prefix_budget > 0 {
+        let mut end = prefix.len().min(prefix_budget);
+        while end > 0 && !prefix.is_char_boundary(end) {
+            end -= 1;
+        }
+        let truncated = prefix[..end].trim_end_matches(['_', '-', '.']);
+        if truncated.is_empty() {
+            let hash = hex::encode(&cleaned.as_bytes()[..cleaned.len().min(8)]);
+            format!("download_{}{}", hash, suffix)
         } else {
-            format!("download_{}.ipa", hex::encode(&cleaned.as_bytes()[..8]))
+            format!("{}{}", truncated, suffix)
         }
     } else {
-        cleaned
+        let hash = hex::encode(&cleaned.as_bytes()[..cleaned.len().min(8)]);
+        format!("download_{}.ipa", hash)
     }
 }
 
@@ -415,17 +443,49 @@ pub fn canonical_ipa_filename(
     version: &str,
     bundle_id: Option<&str>,
 ) -> String {
-    let safe_name = display_name.trim();
-    let safe_version = version.trim();
-    let safe_bundle_id = bundle_id.unwrap_or("").trim();
+    let safe_name = {
+        let s = sanitize_filename_segment(display_name.trim(), true);
+        if s.is_empty() {
+            "app".to_string()
+        } else {
+            s
+        }
+    };
+    let safe_version = {
+        let s = sanitize_filename_segment(version.trim(), true);
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            s
+        }
+    };
+    let safe_bundle_id = sanitize_filename_segment(bundle_id.unwrap_or("").trim(), false);
 
-    let raw = if safe_bundle_id.is_empty() {
-        format!("{}-{}.ipa", safe_name, safe_version)
+    let suffix = if safe_bundle_id.is_empty() {
+        format!("-{}.ipa", safe_version)
     } else {
-        format!("{}-{}@{}.ipa", safe_name, safe_version, safe_bundle_id)
+        format!("-{}@{}.ipa", safe_version, safe_bundle_id)
     };
 
-    sanitize_ipa_filename(&raw)
+    const MAX_FILENAME_BYTES: usize = 255;
+    if safe_name.len() + suffix.len() <= MAX_FILENAME_BYTES {
+        return format!("{}{}", safe_name, suffix);
+    }
+
+    if let Some(budget) = MAX_FILENAME_BYTES.checked_sub(suffix.len()) {
+        if budget > 0 {
+            let mut end = safe_name.len().min(budget);
+            while end > 0 && !safe_name.is_char_boundary(end) {
+                end -= 1;
+            }
+            let truncated = safe_name[..end].trim_end_matches(['_', '-', '.']);
+            if !truncated.is_empty() {
+                return format!("{}{}", truncated, suffix);
+            }
+        }
+    }
+
+    sanitize_ipa_filename(&format!("{}{}", safe_name, suffix))
 }
 
 fn get_state(app: &std::collections::HashMap<String, Value>) -> Option<&Value> {
@@ -637,6 +697,15 @@ pub async fn download_ipa_with_account<S: AppleAuthService>(
     let bundle_display_name = metadata
         .get("bundleDisplayName")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            metadata
+                .get("itemName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("Unknown");
 
     let bundle_short_version = metadata
@@ -645,8 +714,11 @@ pub async fn download_ipa_with_account<S: AppleAuthService>(
         .unwrap_or("1.0");
 
     let bundle_id = metadata
-        .get("bundleId")
+        .get("softwareVersionBundleId")
+        .or_else(|| metadata.get("bundleId"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("");
 
     // OpenList 经验：iOS 16+ OTA 原生安装依赖文件名携带 @bundle_id。
@@ -1502,5 +1574,33 @@ mod tests {
         assert_eq!(store_expired.license_calls.load(Ordering::SeqCst), 0);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn canonical_ipa_filename_preserves_unicode_and_canonical_format() {
+        assert_eq!(
+            canonical_ipa_filename("iSH", "1.3.2", Some("app.ish.iSH")),
+            "iSH-1.3.2@app.ish.iSH.ipa"
+        );
+        assert_eq!(
+            canonical_ipa_filename("香色闺阁", "2.56.1", Some("com.appbox.StandarReader")),
+            "香色闺阁-2.56.1@com.appbox.StandarReader.ipa"
+        );
+        assert_eq!(
+            canonical_ipa_filename("爱阅书香", "6.8.5", Some("one.icc.iFreeTime")),
+            "爱阅书香-6.8.5@one.icc.iFreeTime.ipa"
+        );
+        assert_eq!(
+            canonical_ipa_filename("Shu File", "1.2.4", Some("com.pixelcyber.shu")),
+            "Shu_File-1.2.4@com.pixelcyber.shu.ipa"
+        );
+        assert_eq!(
+            canonical_ipa_filename("../../../Evil: App / Test", "1.0", Some("com.a.b")),
+            "Evil_App_Test-1.0@com.a.b.ipa"
+        );
+        let long =
+            canonical_ipa_filename(&"应用名称".repeat(40), "2.0.1", Some("com.example.long"));
+        assert!(long.len() <= 255);
+        assert!(long.ends_with("-2.0.1@com.example.long.ipa"));
     }
 }

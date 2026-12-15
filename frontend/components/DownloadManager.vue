@@ -288,12 +288,18 @@
                   class="recent-tile"
                   @click="openLocalIpaInstall(ipa)"
                 >
-                  <AppArtwork
-                    :src="ipa.artworkUrl"
-                    :alt="ipa.appName"
-                    :label="ipa.appName"
-                    class="recent-tile__icon"
-                  />
+                  <div class="recent-tile__art-wrap">
+                    <AppArtwork
+                      :src="ipa.artworkUrl"
+                      :alt="ipa.appName"
+                      :label="ipa.appName"
+                      class="recent-tile__icon"
+                    />
+                    <span
+                      v-if="ipa.delisted"
+                      class="recent-tile__delisted"
+                    >下架</span>
+                  </div>
                   <span class="recent-tile__name">{{ ipa.appName || `App ${ipa.appId}` }}</span>
                   <span class="recent-tile__ver font-mono">v{{ ipa.version || '?' }}</span>
                 </button>
@@ -375,6 +381,8 @@
       :favorited-version-ids="currentAppFavoritedVersionIds"
       :version-notes-map="archivedVersionNotes"
       :downloaded-version-ids="currentAppDownloadedVersionIds"
+      :can-contribute="canContributeSelectedApp"
+      :contributing="contributingAppId === String(selectedApp?.trackId || '')"
       @close="emit('app-selected', null)"
       @version-selected="handleVersionSelected"
       @manual-version-submit="handleManualVersionSubmit"
@@ -386,6 +394,7 @@
       @favorite-version="handleRowFavoriteVersion"
       @save-note="handleRowSaveNote"
       @unfavorite-version="handleRowUnfavoriteVersion"
+      @contribute="handleContributeSelectedApp"
     />
 
     <!-- Safari OTA Closure Guide & Desktop QR Sheet -->
@@ -397,6 +406,26 @@
       :download-url="otaGuide.downloadUrl"
       @trigger-install="handleOtaTrigger"
       @download-ipa="handleOtaDownloadFallback"
+    />
+
+    <!-- Community Delisted Contribution Dialog -->
+    <ArchivePublishDialog
+      v-model:visible="publishDialog.visible"
+      v-model:notes="publishDialog.notes"
+      :app-name="publishDialog.appName"
+      :repo-slug="publishDialog.repoSlug"
+      :version-count="publishDialog.versionCount"
+      :preview-json="publishDialog.previewJson"
+      :icon-data-url="publishDialog.iconDataUrl"
+      :has-downloadable-icon="publishDialog.hasDownloadableIcon"
+      :github-token-configured="publishDialog.tokenConfigured || githubTokenConfigured"
+      :warnings="publishDialog.warnings"
+      :loading="publishDialog.loading"
+      :result="publishDialog.result"
+      @open-issue="openGithubIssue"
+      @copy-payload="copyIssuePayload"
+      @download-icon="downloadIconPng"
+      @publish="handleSelectedAppPublish"
     />
   </div>
 </template>
@@ -412,6 +441,8 @@ import { useCurrentVersionArtifacts } from '../composables/useCurrentVersionArti
 import { useDownloadAccountSelection } from '../composables/useDownloadAccountSelection.js'
 import { useDownloadArchiveFavorites } from '../composables/useDownloadArchiveFavorites.js'
 import { useDownloadVersions } from '../composables/useDownloadVersions.js'
+import { useArchivePublish } from '../composables/useArchivePublish.js'
+import { normalizeDelistedPayload } from '../utils/archiveNormalize.js'
 import { apiFetch } from '../utils/api.js'
 import { formatRegionName } from '../utils/region.js'
 import { normalizeFetchedVersion } from '../utils/version.js'
@@ -420,6 +451,7 @@ import { Toast } from './MobileToast.vue'
 import AppArtwork from './AppArtwork.vue'
 import AccountScopeButton from './AccountScopeButton.vue'
 import DownloadVersionSheet from './DownloadVersionSheet.vue'
+import ArchivePublishDialog from './ArchivePublishDialog.vue'
 import InstallGuideSheet from './ui/InstallGuideSheet.vue'
 import SvgIcon from './SvgIcon.vue'
 import closeIcon from '../assets/icons/close.svg?raw'
@@ -434,12 +466,42 @@ const props = defineProps({
 })
 
 const selectedApp = computed(() => props.selectedApp)
-const emit = defineEmits(['download-started', 'app-selected', 'navigate-to-account'])
+const emit = defineEmits(['download-started', 'app-selected', 'navigate-to-account', 'navigate-to-github'])
 
 const searchInputRef = ref(null)
 const isSearchFocused = ref(false)
 const pendingAppStoreCheck = ref(false)
 const downloadedIpaFiles = ref([])
+const remoteDelistedIds = ref(new Set())
+const inReviewIds = ref(new Set())
+const githubTokenConfigured = computed(() => appStore.githubTokenStatus.configured)
+
+const {
+  contributingAppId,
+  publishDialog,
+  prepareCandidateContribution,
+  openGithubIssue,
+  copyIssuePayload,
+  downloadIconPng,
+  doPublish
+} = useArchivePublish({ githubTokenConfigured, remoteDelistedIds })
+
+const loadCommunityDelistedStatus = async () => {
+  try {
+    const [indexRes, contribRes] = await Promise.allSettled([
+      apiFetch(`${API_BASE}/community/delisted-index`),
+      apiFetch(`${API_BASE}/community/contributing-ids`)
+    ])
+    if (indexRes.status === 'fulfilled' && indexRes.value.response.ok && indexRes.value.data?.ok) {
+      const list = normalizeDelistedPayload(indexRes.value.data.data)
+      remoteDelistedIds.value = new Set(list.map(a => String(a?.id || '')).filter(Boolean))
+    }
+    if (contribRes.status === 'fulfilled' && contribRes.value.response.ok && contribRes.value.data?.ok) {
+      const inReview = contribRes.value.data.data?.in_review || []
+      inReviewIds.value = new Set(inReview.map(id => String(id)).filter(Boolean))
+    }
+  } catch {}
+}
 
 const otaGuide = reactive({
   visible: false,
@@ -683,6 +745,35 @@ const currentAppDownloadedVersionIds = computed(() => {
   }
   return set
 })
+
+const canContributeSelectedApp = computed(() => {
+  const app = selectedApp.value
+  const trackId = String(app?.trackId || '')
+  if (!trackId || !/^\d+$/.test(trackId)) return false
+  if (!(app?.isDelisted || app?.delisted)) return false
+  if (remoteDelistedIds.value.has(trackId) || inReviewIds.value.has(trackId)) return false
+  const hasLocalIpa = localIpaByAppId.value.has(trackId)
+  const hasArchived = currentAppFavoritedVersionIds.value.size > 0
+  return hasLocalIpa || hasArchived
+})
+
+const handleContributeSelectedApp = async (app) => {
+  const trackId = String(app?.trackId || '')
+  if (!trackId) return
+  await prepareCandidateContribution({
+    id: trackId,
+    archive_key: trackId,
+    name: app?.trackName || `App ID: ${trackId}`,
+    icon_url: app?.artworkUrl100 || app?.artworkUrl60 || ''
+  })
+}
+
+const handleSelectedAppPublish = async () => {
+  await doPublish()
+  if (publishDialog.result?.ok) {
+    await loadCommunityDelistedStatus()
+  }
+}
 
 // Single trailing Decision Pill state machine (Opus 5.5 §2.6)
 const getDecisionPill = (app) => {
@@ -979,14 +1070,57 @@ watch(
 
 const refreshSelectedAppMetadata = async () => {
   if (!props.selectedApp?.trackId) return
+  const trackId = String(props.selectedApp.trackId)
   const region = accounts.value[selectedAccount.value]?.region || 'US'
-  const needsFill = !props.selectedApp?.formattedPrice || !props.selectedApp?.fileSizeBytes
+  const needsFill = !props.selectedApp?.formattedPrice
+    || !props.selectedApp?.fileSizeBytes
+    || props.selectedApp?.isDirectAppId
   if (!needsFill) return
   try {
-    const { data } = await apiFetch(`${API_BASE}/app-meta?appid=${encodeURIComponent(props.selectedApp.trackId)}&region=${encodeURIComponent(region)}`)
+    const { response, data } = await apiFetch(`${API_BASE}/app-meta?appid=${encodeURIComponent(trackId)}&region=${encodeURIComponent(region)}`)
     const app = data?.data
-    if (!data.ok || !app) return
-    appStore.setSelectedApp({ ...props.selectedApp, ...app })
+    if (response.ok && data?.ok && app) {
+      appStore.setSelectedApp({ ...props.selectedApp, ...app, isDelisted: false, isDirectAppId: false })
+      return
+    }
+    if (response.status === 404) {
+      // 仅当后端多区核验确认已下架（或已存在于社区/本地下架记录）时才标记 isDelisted，避免把跨区未上架误标为已下架
+      const localIpa = localIpaByAppId.value.get(trackId)
+      const confirmedDelisted = data?.delisted === true
+        || remoteDelistedIds.value.has(trackId)
+        || Boolean(localIpa?.delisted)
+      const patch = data?.delisted === false
+        ? { isDelisted: false }
+        : (confirmedDelisted ? { isDelisted: true } : {})
+      if (localIpa) {
+        if (localIpa.appName && !/^app id[:\s]/i.test(localIpa.appName)) patch.trackName = localIpa.appName
+        if (localIpa.bundleId && localIpa.bundleId !== 'unknown.bundle') patch.bundleId = localIpa.bundleId
+        if (localIpa.artistName) patch.artistName = localIpa.artistName
+        if (localIpa.artworkUrl) {
+          patch.artworkUrl100 = localIpa.artworkUrl
+          patch.artworkUrl60 = localIpa.artworkUrl
+        }
+      }
+      if (!patch.trackName || !patch.artworkUrl100) {
+        try {
+          const { response: cResp, data: cData } = await apiFetch(`${API_BASE}/community/delisted/${encodeURIComponent(trackId)}`)
+          if (cResp.ok && cData?.ok && cData.data) {
+            const cApp = cData.data
+            if (data?.delisted !== false) patch.isDelisted = true
+            if (!patch.trackName && cApp.name) patch.trackName = cApp.name
+            if (!patch.bundleId && cApp.bundle_id) patch.bundleId = cApp.bundle_id
+            if (!patch.artistName && cApp.artist_name) patch.artistName = cApp.artist_name
+            if (!patch.artworkUrl100 && cApp.icon_url) {
+              patch.artworkUrl100 = cApp.icon_url
+              patch.artworkUrl60 = cApp.icon_url
+            }
+          }
+        } catch {}
+      }
+      if (Object.keys(patch).length > 0 && String(props.selectedApp?.trackId || '') === trackId) {
+        appStore.setSelectedApp({ ...props.selectedApp, ...patch })
+      }
+    }
   } catch (error) {
     console.warn('Failed to enrich selected app metadata:', error)
   }
@@ -1055,6 +1189,8 @@ onMounted(() => {
   loadAccounts()
   loadArchivedAppIds()
   loadDownloadedIpaFiles()
+  loadCommunityDelistedStatus()
+  appStore.loadGithubTokenStatus().catch(() => {})
   restoreStateFromStore()
   isHttps.value = window.location.protocol === 'https:'
   currentProtocol.value = window.location.protocol
@@ -1066,6 +1202,7 @@ onMounted(() => {
 onActivated(() => {
   loadArchivedAppIds()
   loadDownloadedIpaFiles()
+  loadCommunityDelistedStatus()
 })
 
 onBeforeUnmount(() => {
@@ -1327,10 +1464,29 @@ onBeforeUnmount(() => {
   color: var(--label-1);
 }
 
+.recent-tile__art-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
 .recent-tile__icon {
   width: 56px !important;
   height: 56px !important;
   border-radius: 13px !important;
+}
+
+.recent-tile__delisted {
+  position: absolute;
+  top: -3px;
+  right: -5px;
+  padding: 1px 5px;
+  border-radius: var(--r-pill);
+  background: var(--warning-tint);
+  color: var(--warning-ink);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  box-shadow: 0 0 0 1.5px var(--bg-canvas);
 }
 
 .recent-tile__name {

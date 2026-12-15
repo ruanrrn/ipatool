@@ -25,8 +25,23 @@
       />
 
       <div class="ipa-card__info">
-        <div class="ipa-card__name">
-          {{ item.appName || item.fileName || '未知应用' }}
+        <div class="ipa-card__title-row">
+          <div class="ipa-card__name">
+            {{ item.appName || item.fileName || '未知应用' }}
+          </div>
+          <span
+            v-if="item.delisted"
+            class="ipa-tag ipa-tag--delisted"
+            title="该应用已从 App Store 下架"
+          >已下架</span>
+          <span
+            v-if="item.delisted && communityStatus === 'archived'"
+            class="ipa-tag ipa-tag--archived"
+          >已收录</span>
+          <span
+            v-else-if="item.delisted && communityStatus === 'in_review'"
+            class="ipa-tag ipa-tag--review"
+          >审核中</span>
         </div>
         <div class="ipa-card__meta font-mono">
           <span>v{{ item.version || '未知' }}</span>
@@ -40,6 +55,17 @@
           {{ item.bundleId }}
         </div>
       </div>
+
+      <button
+        v-if="canContribute"
+        type="button"
+        class="ipa-contribute-pill"
+        :disabled="contributing"
+        title="将该已下架应用元数据贡献到社区归档"
+        @click.stop="emit('contribute', item)"
+      >
+        {{ contributing ? '准备中…' : '贡献' }}
+      </button>
     </div>
 
     <!-- Live Upload Progress Track -->
@@ -116,8 +142,8 @@
           v-else-if="isUploaded"
           type="button"
           class="ipa-btn ipa-btn--synced"
-          title="已备份到 WebDAV（点击可查看路径或重新上传）"
-          @click="emit('upload-webdav', item)"
+          disabled
+          title="该版本已备份到 WebDAV"
         >
           <SvgIcon
             class="h-3.5 w-3.5"
@@ -190,10 +216,13 @@ const props = defineProps({
   webdavUpload: { type: Object, default: null },
   webdavConfigured: { type: Boolean, default: true },
   selectable: { type: Boolean, default: false },
-  selected: { type: Boolean, default: false }
+  selected: { type: Boolean, default: false },
+  canContribute: { type: Boolean, default: false },
+  contributing: { type: Boolean, default: false },
+  communityStatus: { type: String, default: '' }
 })
 
-const emit = defineEmits(['download', 'install', 'upload-webdav', 'remove', 'open-menu', 'toggle-select'])
+const emit = defineEmits(['download', 'install', 'upload-webdav', 'remove', 'open-menu', 'toggle-select', 'contribute'])
 
 const uploadState = computed(() => props.webdavUpload || props.item?.webdavUpload || null)
 const isUploading = computed(() => uploadState.value?.status === 'uploading')
@@ -264,6 +293,13 @@ const formatFileSize = (bytes) => {
   min-width: 0;
 }
 
+.ipa-card__title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .ipa-card__name {
   font-size: 15.5px;
   font-weight: 600;
@@ -273,6 +309,57 @@ const formatFileSize = (bytes) => {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.ipa-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
+}
+
+.ipa-tag--delisted {
+  background: var(--warning-tint);
+  color: var(--warning-ink);
+}
+
+.ipa-tag--archived {
+  background: var(--success-tint);
+  color: var(--success-ink);
+}
+
+.ipa-tag--review {
+  background: var(--fill-3);
+  color: var(--label-2);
+}
+
+.ipa-contribute-pill {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--r-pill);
+  border: none;
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform var(--dur-fast) var(--ease-ios), opacity var(--dur-fast) ease;
+}
+
+.ipa-contribute-pill:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.ipa-contribute-pill:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .ipa-card__meta {
@@ -374,9 +461,13 @@ const formatFileSize = (bytes) => {
 
 .ipa-btn--synced {
   background: transparent;
-  color: var(--label-2);
+  color: var(--success-ink);
   font-weight: 500;
   padding: 0 8px;
+}
+
+.ipa-btn--synced:disabled {
+  opacity: 1;
 }
 
 .ipa-btn--more {
