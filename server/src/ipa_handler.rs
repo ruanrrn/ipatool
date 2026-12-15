@@ -1598,7 +1598,8 @@ mod tests {
             canonical_ipa_filename("../../../Evil: App / Test", "1.0", Some("com.a.b")),
             "Evil_App_Test-1.0@com.a.b.ipa"
         );
-        let long = canonical_ipa_filename(&"应用名称".repeat(40), "2.0.1", Some("com.example.long"));
+        let long =
+            canonical_ipa_filename(&"应用名称".repeat(40), "2.0.1", Some("com.example.long"));
         assert!(long.len() <= 255);
         assert!(long.ends_with("-2.0.1@com.example.long.ipa"));
     }

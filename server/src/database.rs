@@ -574,7 +574,10 @@ impl Database {
             .iter()
             .any(|(_, name, _, _, _, _)| name == "delisted");
         if !has_delisted {
-            let _ = conn.execute("ALTER TABLE download_records ADD COLUMN delisted INTEGER", []);
+            let _ = conn.execute(
+                "ALTER TABLE download_records ADD COLUMN delisted INTEGER",
+                [],
+            );
         }
 
         let has_webdav_remote_url = table_info

@@ -920,10 +920,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let content = b"propfind-existing-payload".to_vec();
-        let path = std::env::temp_dir().join(format!(
-            "webdav-skip-propfind-{}.ipa",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("webdav-skip-propfind-{}.ipa", uuid::Uuid::new_v4()));
         std::fs::write(&path, &content).unwrap();
         let expected_len = content.len();
 
@@ -937,7 +935,11 @@ mod tests {
                 let read = socket.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..read]);
                 let first_line = req.lines().next().unwrap_or("").to_string();
-                let method = first_line.split_whitespace().next().unwrap_or("").to_string();
+                let method = first_line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
                 methods.push(method.clone());
                 if method == "HEAD" {
                     socket
@@ -981,7 +983,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let content = vec![7u8; 200_000];
-        let path = std::env::temp_dir().join(format!("webdav-overwrite-{}.ipa", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("webdav-overwrite-{}.ipa", uuid::Uuid::new_v4()));
         std::fs::write(&path, &content).unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1022,7 +1025,9 @@ mod tests {
                 received.extend_from_slice(&buffer[..read]);
             }
             socket
-                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await
                 .unwrap();
             received[header_end..].len()
@@ -1058,7 +1063,9 @@ mod tests {
             let mut probe_buf = [0u8; 4096];
             let _ = probe_socket.read(&mut probe_buf).await.unwrap();
             probe_socket
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await
                 .unwrap();
             drop(probe_socket);
@@ -1155,7 +1162,9 @@ mod tests {
             let mut probe_buf = [0u8; 4096];
             let _ = probe_socket.read(&mut probe_buf).await.unwrap();
             probe_socket
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await
                 .unwrap();
             drop(probe_socket);

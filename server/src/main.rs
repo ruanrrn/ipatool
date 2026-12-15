@@ -30,10 +30,9 @@ use ipa_webtool_services::models::{
 use ipa_webtool_services::DownloadRecord;
 use ipa_webtool_services::{
     canonical_ipa_filename, download_ipa_with_account, generate_plist, get_license_error_message,
-    inspect_ipa_path, read_bundle_identifier_from_ipa, AccountStore,
-    BatchItem, Database, DownloadManager, DownloadParams, InstallQuery, IpaInspection, JobEndEvent,
-    JobEvent, JobHandle, JobLogEvent, JobProgressEvent, JobProgressPayload, JobState, JobStore,
-    NewSubscription,
+    inspect_ipa_path, read_bundle_identifier_from_ipa, AccountStore, BatchItem, Database,
+    DownloadManager, DownloadParams, InstallQuery, IpaInspection, JobEndEvent, JobEvent, JobHandle,
+    JobLogEvent, JobProgressEvent, JobProgressPayload, JobState, JobStore, NewSubscription,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -384,9 +383,9 @@ fn remote_url_matches_target(
     if dir_trimmed.is_empty() || url_trimmed.is_empty() {
         return false;
     }
-    url_trimmed
-        .strip_prefix(dir_trimmed)
-        .is_some_and(|rest| rest.starts_with('/') && !rest[1..].is_empty() && !rest[1..].contains('/'))
+    url_trimmed.strip_prefix(dir_trimmed).is_some_and(|rest| {
+        rest.starts_with('/') && !rest[1..].is_empty() && !rest[1..].contains('/')
+    })
 }
 
 fn clear_mismatched_webdav_uploads(target: Option<&ipa_webtool_services::webdav::WebDAVTarget>) {
@@ -396,7 +395,9 @@ fn clear_mismatched_webdav_uploads(target: Option<&ipa_webtool_services::webdav:
             return true;
         }
         match (target, state.remote_url.as_deref()) {
-            (Some(t), Some(url)) if state.status == "completed" => remote_url_matches_target(url, t),
+            (Some(t), Some(url)) if state.status == "completed" => {
+                remote_url_matches_target(url, t)
+            }
             _ => false,
         }
     });
@@ -535,8 +536,10 @@ async fn execute_tracked_webdav_upload(
     target: ipa_webtool_services::webdav::WebDAVTarget,
     db: Arc<Mutex<Database>>,
     check_existing: bool,
-) -> Result<ipa_webtool_services::webdav::WebDAVUploadOutcome, ipa_webtool_services::webdav::WebDAVError>
-{
+) -> Result<
+    ipa_webtool_services::webdav::WebDAVUploadOutcome,
+    ipa_webtool_services::webdav::WebDAVError,
+> {
     let progress_id = artifact_id.clone();
     let on_progress = move |uploaded, total| {
         let pct = calc_webdav_upload_progress(uploaded, total);
@@ -590,11 +593,8 @@ async fn execute_tracked_webdav_upload(
     if let Ok(ref outcome) = result {
         let path_str = file_path.to_string_lossy().to_string();
         if let Ok(db_guard) = db.lock() {
-            let _ = db_guard.mark_download_record_webdav_uploaded(
-                &path_str,
-                &outcome.remote_url,
-                &now,
-            );
+            let _ =
+                db_guard.mark_download_record_webdav_uploaded(&path_str, &outcome.remote_url, &now);
         }
         invalidate_webdav_remote_cache().await;
     }
@@ -2085,10 +2085,7 @@ fn is_placeholder_bundle_id(value: &str) -> bool {
 
 fn is_placeholder_app_name(value: &str) -> bool {
     let trimmed = value.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("unknown")
-        || trimmed == "未知应用"
-    {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") || trimmed == "未知应用" {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -2876,7 +2873,10 @@ mod tests {
             unicode.contains("filename*=UTF-8''%E9%A6%99%E8%89%B2%E9%97%BA%E9%98%81"),
             "{unicode}"
         );
-        assert!(unicode.contains("@com.appbox.StandarReader.ipa"), "{unicode}");
+        assert!(
+            unicode.contains("@com.appbox.StandarReader.ipa"),
+            "{unicode}"
+        );
     }
 
     #[test]
@@ -3364,7 +3364,10 @@ mod tests {
             extract_app_id_from_pr_title("[Contribution] 爱阅书香 (Pro) (1453686961)"),
             Some("1453686961".to_string())
         );
-        assert_eq!(extract_app_id_from_pr_title("feat: update readme (docs)"), None);
+        assert_eq!(
+            extract_app_id_from_pr_title("feat: update readme (docs)"),
+            None
+        );
     }
 
     #[test]
@@ -7234,8 +7237,10 @@ async fn upload_ipa_file_to_webdav(
     let remote_name = match ipa_webtool_services::webdav::remote_filename(&file_path) {
         Ok(name) => name,
         Err(e) => {
-            return HttpResponse::BadRequest()
-                .json(ApiResponse::<String>::error(format!("无法解析文件名: {}", e)));
+            return HttpResponse::BadRequest().json(ApiResponse::<String>::error(format!(
+                "无法解析文件名: {}",
+                e
+            )));
         }
     };
     match ipa_webtool_services::webdav::check_remote_file_exists(&target, &remote_name, file_size)
@@ -8082,7 +8087,9 @@ async fn backfill_missing_delisted_flags(db: &Arc<Mutex<Database>>) -> bool {
     let mut changed = false;
     if let Ok(db_guard) = db.lock() {
         for (app_id, is_delisted) in results {
-            if let Ok(updated) = db_guard.update_download_records_delisted_by_app_id(&app_id, is_delisted) {
+            if let Ok(updated) =
+                db_guard.update_download_records_delisted_by_app_id(&app_id, is_delisted)
+            {
                 if updated > 0 {
                     changed = true;
                 }
