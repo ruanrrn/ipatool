@@ -339,8 +339,19 @@ static COMMUNITY_DELISTED_INDEX_CACHE: std::sync::LazyLock<
 static COMMUNITY_DELISTED_APP_CACHE: std::sync::LazyLock<
     RwLock<HashMap<String, (Instant, CommunityDelistedAppDetail)>>,
 > = std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
-static STORE_STATUS_CACHE: std::sync::LazyLock<RwLock<HashMap<String, (Instant, bool)>>> =
+#[derive(Debug, Clone)]
+struct StoreStatusCacheEntry {
+    cached_at: Instant,
+    still_on_store: bool,
+    checked_regions: HashSet<String>,
+}
+
+static STORE_STATUS_CACHE: std::sync::LazyLock<RwLock<HashMap<String, StoreStatusCacheEntry>>> =
     std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
+static DELISTED_BACKFILL_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DELISTED_BACKFILL_LAST_RUN: std::sync::LazyLock<std::sync::Mutex<Option<Instant>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 type LocalDelistedCandidatesCache = RwLock<Option<(Instant, Vec<LocalDelistedCandidate>)>>;
 static LOCAL_DELISTED_CANDIDATES_CACHE: std::sync::LazyLock<LocalDelistedCandidatesCache> =
     std::sync::LazyLock::new(|| RwLock::new(None));
@@ -358,6 +369,8 @@ static CONTRIBUTING_IDS_CACHE: std::sync::LazyLock<ContributingIdsCache> =
 const PURCHASE_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const COMMUNITY_ARCHIVE_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const STORE_STATUS_CACHE_TTL_SECS: u64 = 3600; // 1 hour
+const STORE_STATUS_LOOKUP_TIMEOUT_SECS: u64 = 8;
+const DELISTED_BACKFILL_COOLDOWN_SECS: u64 = 60;
 const LOCAL_DELISTED_CANDIDATES_CACHE_TTL_SECS: u64 = 60; // 1 minute
 const WEBDAV_REMOTE_FILES_CACHE_TTL_SECS: u64 = 30; // 30 seconds
 const CONTRIBUTING_IDS_CACHE_TTL_SECS: u64 = 120; // 2 minutes
@@ -3032,6 +3045,41 @@ mod tests {
         assert_eq!(archive.artist_name.as_deref(), Some("PixelCyber"));
         assert!(archive.delisted);
         assert_eq!(archive.versions.len(), 2);
+    }
+
+    #[test]
+    fn negative_store_status_cache_probes_unchecked_preferred_region() {
+        let now = Instant::now();
+        let neg_entry = StoreStatusCacheEntry {
+            cached_at: now,
+            still_on_store: false,
+            checked_regions: ["US", "CN"].into_iter().map(str::to_string).collect(),
+        };
+
+        let us_cn = vec!["US".to_string(), "CN".to_string()];
+        assert_eq!(
+            resolve_store_status_from_cache(Some(&neg_entry), &us_cn),
+            StoreCacheLookup::Hit(false)
+        );
+
+        let jp_us_cn = vec!["JP".to_string(), "US".to_string(), "CN".to_string()];
+        assert_eq!(
+            resolve_store_status_from_cache(Some(&neg_entry), &jp_us_cn),
+            StoreCacheLookup::ProbeMissing {
+                missing: vec!["JP".to_string()],
+                prior_checked: neg_entry.checked_regions.clone(),
+            }
+        );
+
+        let pos_entry = StoreStatusCacheEntry {
+            cached_at: now,
+            still_on_store: true,
+            checked_regions: ["JP"].into_iter().map(str::to_string).collect(),
+        };
+        assert_eq!(
+            resolve_store_status_from_cache(Some(&pos_entry), &us_cn),
+            StoreCacheLookup::Hit(true)
+        );
     }
 
     #[test]
@@ -6994,7 +7042,7 @@ async fn download_record_file(
 
 async fn get_ipa_files(req: HttpRequest, data: web::Data<AppState>) -> impl Responder {
     let base_url = build_base_url(&req);
-    backfill_missing_delisted_flags(&data.db).await;
+    trigger_delisted_backfill_in_background(Arc::clone(&data.db));
 
     let webdav_target = {
         let db_guard = data.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -8195,55 +8243,111 @@ async fn fetch_community_delisted_app(app_id: &str) -> Option<CommunityDelistedA
     Some(app)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StoreCacheLookup {
+    Hit(bool),
+    ProbeMissing {
+        missing: Vec<String>,
+        prior_checked: HashSet<String>,
+    },
+    ProbeAll,
+}
+
+fn resolve_store_status_from_cache(
+    entry: Option<&StoreStatusCacheEntry>,
+    required_regions: &[String],
+) -> StoreCacheLookup {
+    let Some(entry) = entry else {
+        return StoreCacheLookup::ProbeAll;
+    };
+    if entry.cached_at.elapsed().as_secs() >= STORE_STATUS_CACHE_TTL_SECS {
+        return StoreCacheLookup::ProbeAll;
+    }
+    if entry.still_on_store {
+        return StoreCacheLookup::Hit(true);
+    }
+    let missing: Vec<String> = required_regions
+        .iter()
+        .filter(|region| !entry.checked_regions.contains(region.as_str()))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        StoreCacheLookup::Hit(false)
+    } else {
+        StoreCacheLookup::ProbeMissing {
+            missing,
+            prior_checked: entry.checked_regions.clone(),
+        }
+    }
+}
+
 /// 检查应用是否仍在 App Store 上架。
 /// 按优先地区（账号地区 -> US -> CN 去重）探测：
 /// - 任意地区返回 `resultCount > 0` -> `Some(true)`（仍在商店）
 /// - 全部探测地区均正常返回 200 且 `resultCount == 0` -> `Some(false)`（确认已下架）
+/// - 负缓存按已探测地区集合记录：后续若传入未探测过的地区（如 JP），会补查该地区而非复用旧负缓存
 /// - 发生网络/非 200 错误且未命中任何上架记录 -> `None`（状态不确定，不误标）
 async fn check_app_still_on_store(app_id: &str, preferred_region: Option<&str>) -> Option<bool> {
-    {
-        let cache = STORE_STATUS_CACHE.read().await;
-        if let Some((cached_at, still_on_store)) = cache.get(app_id) {
-            if cached_at.elapsed().as_secs() < STORE_STATUS_CACHE_TTL_SECS {
-                return Some(*still_on_store);
-            }
-        }
-    }
-
-    let mut regions: Vec<String> = Vec::with_capacity(3);
+    let mut required_regions: Vec<String> = Vec::with_capacity(3);
     if let Some(pref) = preferred_region
         .map(str::trim)
         .filter(|r| r.len() >= 2 && r.len() <= 3)
     {
-        regions.push(pref.to_uppercase());
+        required_regions.push(pref.to_uppercase());
     }
     for fallback in ["US", "CN"] {
-        if !regions.iter().any(|r| r.eq_ignore_ascii_case(fallback)) {
-            regions.push(fallback.to_string());
+        if !required_regions
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(fallback))
+        {
+            required_regions.push(fallback.to_string());
         }
     }
 
+    let lookup_plan = {
+        let cache = STORE_STATUS_CACHE.read().await;
+        resolve_store_status_from_cache(cache.get(app_id), &required_regions)
+    };
+
+    let (probe_regions, mut checked_regions) = match lookup_plan {
+        StoreCacheLookup::Hit(still_on_store) => return Some(still_on_store),
+        StoreCacheLookup::ProbeMissing {
+            missing,
+            prior_checked,
+        } => (missing, prior_checked),
+        StoreCacheLookup::ProbeAll => (required_regions, HashSet::new()),
+    };
+
     let client = build_http_client();
+    let timeout = Duration::from_secs(STORE_STATUS_LOOKUP_TIMEOUT_SECS);
     let mut all_ok = true;
     let mut checked_any = false;
-    for region in &regions {
+    for region in &probe_regions {
         let url = format!(
             "https://itunes.apple.com/lookup?id={}&country={}",
             urlencoding::encode(app_id),
             urlencoding::encode(region)
         );
-        match client.get(&url).send().await {
+        match client.get(&url).timeout(timeout).send().await {
             Ok(response) if response.status().is_success() => {
                 match response.json::<serde_json::Value>().await {
                     Ok(json) => {
                         checked_any = true;
+                        checked_regions.insert(region.clone());
                         let count = json
                             .get("resultCount")
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0);
                         if count > 0 {
                             let mut cache = STORE_STATUS_CACHE.write().await;
-                            cache.insert(app_id.to_string(), (Instant::now(), true));
+                            cache.insert(
+                                app_id.to_string(),
+                                StoreStatusCacheEntry {
+                                    cached_at: Instant::now(),
+                                    still_on_store: true,
+                                    checked_regions,
+                                },
+                            );
                             return Some(true);
                         }
                     }
@@ -8260,11 +8364,51 @@ async fn check_app_still_on_store(app_id: &str, preferred_region: Option<&str>) 
 
     if checked_any && all_ok {
         let mut cache = STORE_STATUS_CACHE.write().await;
-        cache.insert(app_id.to_string(), (Instant::now(), false));
+        cache.insert(
+            app_id.to_string(),
+            StoreStatusCacheEntry {
+                cached_at: Instant::now(),
+                still_on_store: false,
+                checked_regions,
+            },
+        );
         return Some(false);
     }
 
     None
+}
+
+/// 在后台异步执行历史下架标记回填（单飞 + 冷却保护），绝不阻塞本地 IPA / 收藏列表响应。
+fn trigger_delisted_backfill_in_background(db: Arc<Mutex<Database>>) {
+    {
+        let last_run = DELISTED_BACKFILL_LAST_RUN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = *last_run {
+            if at.elapsed().as_secs() < DELISTED_BACKFILL_COOLDOWN_SECS {
+                return;
+            }
+        }
+    }
+    if DELISTED_BACKFILL_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let _ = backfill_missing_delisted_flags(&db).await;
+        if let Ok(mut last_run) = DELISTED_BACKFILL_LAST_RUN.lock() {
+            *last_run = Some(Instant::now());
+        }
+        DELISTED_BACKFILL_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    });
 }
 
 /// 为历史记录中 `delisted IS NULL` 的已完成下载回填下架标记（按 app_id 去重并并发探测，
@@ -9037,7 +9181,7 @@ async fn publish_community_archive(
     let (owner, repo) = community_archive_repo();
 
     // 从 local archive 或 download records 加载 app 数据（并从下载记录补全真实名称/Bundle ID/版本）
-    backfill_missing_delisted_flags(&data.db).await;
+    trigger_delisted_backfill_in_background(Arc::clone(&data.db));
     let all_records = {
         let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
         normalize_download_record_artifact_paths(&db, &data.downloads_dir);
@@ -9340,7 +9484,7 @@ fn resolve_archive_dir() -> PathBuf {
 }
 
 async fn get_archive_apps(data: web::Data<AppState>) -> impl Responder {
-    backfill_missing_delisted_flags(&data.db).await;
+    trigger_delisted_backfill_in_background(Arc::clone(&data.db));
     let records = data
         .db
         .lock()
@@ -9530,7 +9674,12 @@ async fn get_community_delisted_app(path: web::Path<String>) -> impl Responder {
 }
 
 async fn get_local_delisted_candidates(data: web::Data<AppState>) -> impl Responder {
-    let backfilled = backfill_missing_delisted_flags(&data.db).await;
+    let backfilled = tokio::time::timeout(
+        Duration::from_secs(12),
+        backfill_missing_delisted_flags(&data.db),
+    )
+    .await
+    .unwrap_or(false);
     if !backfilled {
         let cache = LOCAL_DELISTED_CANDIDATES_CACHE.read().await;
         if let Some((cached_at, candidates)) = cache.as_ref() {
@@ -9570,7 +9719,7 @@ async fn prepare_community_contribution(
         return invalid_app_id_response();
     }
 
-    backfill_missing_delisted_flags(&data.db).await;
+    trigger_delisted_backfill_in_background(Arc::clone(&data.db));
     let all_records = {
         let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
         normalize_download_record_artifact_paths(&db, &data.downloads_dir);
@@ -9960,6 +10109,7 @@ async fn main() -> std::io::Result<()> {
 
     // 将数据库包装在 Arc<Mutex<Database>> 中
     let db_arc = Arc::new(Mutex::new(db));
+    trigger_delisted_backfill_in_background(Arc::clone(&db_arc));
 
     // 初始化下载管理器
     let download_manager = Arc::new(DownloadManager::new(
