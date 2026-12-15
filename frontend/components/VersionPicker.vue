@@ -255,7 +255,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { getVersionId, getVersionLabel, normalizeVersionSize } from '../utils/version.js'
 
 const props = defineProps({
@@ -289,6 +289,15 @@ const showManualInline = ref(false)
 const manualIdText = ref('')
 const manualInputRef = ref(null)
 const noteInputRefs = new Map()
+
+watch(() => props.appid, () => {
+  versionFilter.value = ''
+  freshVersionId.value = ''
+  poppedVersionId.value = ''
+  openMenuVersionId.value = ''
+  showManualInline.value = false
+  manualIdText.value = ''
+})
 
 const setNoteInputRef = (verId, el) => {
   if (el) noteInputRefs.set(verId, el)

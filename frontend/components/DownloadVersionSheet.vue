@@ -100,6 +100,7 @@
         </div>
 
         <VersionPicker
+          :key="appid || app?.trackId || 'none'"
           :versions="versions"
           :selected-version="selectedVersion"
           :versions-fetched="versionsFetched"
@@ -272,6 +273,7 @@
               </div>
 
               <VersionPicker
+                :key="appid || app?.trackId || 'none'"
                 :versions="versions"
                 :selected-version="selectedVersion"
                 :versions-fetched="versionsFetched"

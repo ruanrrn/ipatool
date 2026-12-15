@@ -18,10 +18,10 @@
           <button
             type="button"
             class="queue-text-btn"
-            :disabled="ipaLoading"
-            @click="loadArtifacts"
+            :disabled="ipaLoading || batchLoading"
+            @click="refreshQueue"
           >
-            {{ ipaLoading ? '刷新中…' : '刷新' }}
+            {{ ipaLoading || batchLoading ? '刷新中…' : '刷新' }}
           </button>
         </div>
       </div>
@@ -313,7 +313,7 @@ const togglePause = (taskId) => {
 }
 
 // Batch queue check (only renders section when tasks actually exist)
-const { tasks: batchTasks, fetchTasks: fetchBatchTasks } = useBatchTasks()
+const { tasks: batchTasks, loading: batchLoading, fetchTasks: fetchBatchTasks } = useBatchTasks()
 const batchExpanded = ref(false)
 
 // Filtering, Sorting & Desktop Multi-select
@@ -827,6 +827,11 @@ watch(
   { immediate: true }
 )
 
+const refreshQueue = () => Promise.allSettled([
+  loadArtifacts(),
+  fetchBatchTasks()
+])
+
 onMounted(() => {
   loadArtifacts()
   loadWebdavConfig()
@@ -837,6 +842,7 @@ onMounted(() => {
 onActivated(() => {
   loadArtifacts()
   loadWebdavConfig()
+  fetchBatchTasks().catch(() => {})
 })
 
 onDeactivated(() => {
