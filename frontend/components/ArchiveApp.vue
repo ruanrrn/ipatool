@@ -98,7 +98,7 @@
                   :disabled="contributingAppId === group.appId"
                   @click="handleContributeGroup(group)"
                 >
-                  {{ contributingAppId === group.appId ? '准备中…' : '贡献 PR' }}
+                  {{ contributingAppId === group.appId ? '准备中…' : '贡献' }}
                 </button>
               </header>
 
@@ -261,28 +261,8 @@
           </div>
         </div>
 
-        <!-- Tab 3: Local Delisted Candidates & GitHub PR Contribution -->
+        <!-- Tab 3: Local Delisted Candidates & Community Contribution -->
         <div v-show="activeTab === 'candidates'">
-          <!-- Missing GitHub PAT Empty/Guide Card (Opus 5.5 §5.4) -->
-          <div
-            v-if="!githubTokenConfigured"
-            class="aplus-group pat-banner"
-          >
-            <div class="pat-banner__title">
-              连接 GitHub 以贡献下架归档
-            </div>
-            <p class="pat-banner__desc">
-              检测到本地有 {{ localCandidates.length }} 个商店未收录候选。配置 GitHub PAT 后可预览元数据 Diff 并一键发起 PR。
-            </p>
-            <button
-              type="button"
-              class="pat-banner__btn"
-              @click="emit('navigate-to-github')"
-            >
-              去配置 GitHub PAT →
-            </button>
-          </div>
-
           <div
             v-if="localCandidatesLoading && localCandidates.length === 0"
             class="archive-loading"
@@ -335,7 +315,7 @@
                 :disabled="contributingAppId === (app.archive_key || app.id)"
                 @click="handleCandidateContribute(app)"
               >
-                {{ contributingAppId === (app.archive_key || app.id) ? '准备中…' : (githubTokenConfigured ? '贡献 PR' : '去配置 PAT') }}
+                {{ contributingAppId === (app.archive_key || app.id) ? '准备中…' : '贡献' }}
               </button>
             </div>
           </div>
@@ -357,10 +337,18 @@
       v-model:visible="publishDialog.visible"
       v-model:notes="publishDialog.notes"
       :app-name="publishDialog.appName"
+      :repo-slug="publishDialog.repoSlug"
+      :version-count="publishDialog.versionCount"
       :preview-json="publishDialog.previewJson"
+      :icon-data-url="publishDialog.iconDataUrl"
+      :has-downloadable-icon="publishDialog.hasDownloadableIcon"
+      :github-token-configured="publishDialog.tokenConfigured || githubTokenConfigured"
       :warnings="publishDialog.warnings"
       :loading="publishDialog.loading"
       :result="publishDialog.result"
+      @open-issue="openGithubIssue"
+      @copy-payload="copyIssuePayload"
+      @download-icon="downloadIconPng"
       @publish="handlePublishAndRefresh"
     />
   </div>
@@ -382,7 +370,7 @@ import { useArchiveDownload } from '../composables/useArchiveDownload.js'
 import { useArchivePublish } from '../composables/useArchivePublish.js'
 import { useArchiveVersions } from '../composables/useArchiveVersions.js'
 
-const emit = defineEmits(['navigate-to-github'])
+defineEmits(['navigate-to-github'])
 const appStore = useAppStore()
 
 const activeTab = computed({
@@ -530,14 +518,13 @@ const {
   contributingAppId,
   publishDialog,
   prepareCandidateContribution,
+  openGithubIssue,
+  copyIssuePayload,
+  downloadIconPng,
   doPublish
 } = useArchivePublish({ githubTokenConfigured, remoteDelistedIds })
 
 const handleCandidateContribute = (app) => {
-  if (!githubTokenConfigured.value) {
-    emit('navigate-to-github')
-    return
-  }
   prepareCandidateContribution(app)
 }
 
@@ -736,39 +723,23 @@ onActivated(refreshArchiveView)
   padding: 40px 0;
 }
 
-.archive-empty-card,
-.pat-banner {
+.archive-empty-card {
   padding: 24px 18px;
   text-align: center;
   margin-bottom: 16px;
 }
 
-.archive-empty-card__title,
-.pat-banner__title {
+.archive-empty-card__title {
   font-size: 15.5px;
   font-weight: 600;
   color: var(--label-1);
 }
 
-.archive-empty-card__desc,
-.pat-banner__desc {
+.archive-empty-card__desc {
   font-size: 13px;
   color: var(--label-2);
   margin-top: 6px;
   line-height: 1.5;
-}
-
-.pat-banner__btn {
-  margin-top: 14px;
-  height: 38px;
-  padding: 0 18px;
-  border: none;
-  border-radius: var(--r-pill);
-  background: var(--accent);
-  color: var(--on-accent);
-  font-size: 13.5px;
-  font-weight: 600;
-  cursor: pointer;
 }
 
 /* Opus 5.5 Outside Group Head */

@@ -350,12 +350,16 @@ static WEBDAV_UPLOADS: std::sync::LazyLock<std::sync::RwLock<HashMap<String, Web
 type WebDAVRemoteFilesCache = RwLock<Option<(Instant, String, HashSet<String>)>>;
 static WEBDAV_REMOTE_FILES_CACHE: std::sync::LazyLock<WebDAVRemoteFilesCache> =
     std::sync::LazyLock::new(|| RwLock::new(None));
+type ContributingIdsCache = RwLock<Option<(Instant, Vec<String>)>>;
+static CONTRIBUTING_IDS_CACHE: std::sync::LazyLock<ContributingIdsCache> =
+    std::sync::LazyLock::new(|| RwLock::new(None));
 
 const PURCHASE_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const COMMUNITY_ARCHIVE_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const STORE_STATUS_CACHE_TTL_SECS: u64 = 3600; // 1 hour
 const LOCAL_DELISTED_CANDIDATES_CACHE_TTL_SECS: u64 = 60; // 1 minute
 const WEBDAV_REMOTE_FILES_CACHE_TTL_SECS: u64 = 30; // 30 seconds
+const CONTRIBUTING_IDS_CACHE_TTL_SECS: u64 = 120; // 2 minutes
 const STORE_STATUS_CHECK_CONCURRENCY: usize = 8;
 const PURCHASE_STATUS_CHECK_CONCURRENCY: usize = 4;
 const WEBDAV_UPLOADS_MAX_ENTRIES: usize = 200;
@@ -3344,6 +3348,23 @@ mod tests {
         // verify the stored hash in DB
         let stored = "$2b$12$0PJlomYxFRPWbHTKWypoSelCZjiq0FvqHwFKT.6z38Qv/nnk6Wl/W";
         assert!(bcrypt::verify("admin123", stored).unwrap());
+    }
+
+    #[test]
+    fn extract_app_id_from_pr_and_issue_titles_handles_nested_parens() {
+        assert_eq!(
+            extract_app_id_from_pr_title("feat: add delisted app Thor (1210562295)"),
+            Some("1210562295".to_string())
+        );
+        assert_eq!(
+            extract_app_id_from_pr_title("[Contribution] Thor (HTTP Sniffer) (1210562295)"),
+            Some("1210562295".to_string())
+        );
+        assert_eq!(
+            extract_app_id_from_pr_title("[Contribution] 爱阅书香 (Pro) (1453686961)"),
+            Some("1453686961".to_string())
+        );
+        assert_eq!(extract_app_id_from_pr_title("feat: update readme (docs)"), None);
     }
 
     #[test]
@@ -7703,9 +7724,9 @@ impl CommunityDelistedAppDetail {
             name: app.name.clone(),
             bundle_id: app.bundle_id.clone(),
             artist_name: artist_name.or_else(|| {
-                let by = &app.added_by;
-                if !by.is_empty() && by != "user" {
-                    Some(by.clone())
+                let by = app.added_by.trim();
+                if !by.is_empty() && by != "user" && by != "local-download-records" {
+                    Some(by.to_string())
                 } else {
                     None
                 }
@@ -7743,9 +7764,13 @@ struct PrepareContributionRequest {
 struct PrepareContributionResponse {
     app_id: String,
     source: String,
+    repo_slug: String,
+    issue_title: String,
     github_token_configured: bool,
     app: CommunityDelistedAppDetail,
     icon_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon_url: Option<String>,
     /// Base64 data URL of the app icon (data:image/png;base64,...)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icon_data_url: Option<String>,
@@ -8917,6 +8942,12 @@ async fn publish_community_archive(
     if !create_resp.status().is_success() {
         let status = create_resp.status();
         let text = create_resp.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return HttpResponse::BadGateway().json(ApiResponse::<()>::error(format!(
+                "创建分支失败（HTTP 403）：当前 GitHub PAT 对 {}/{} 缺少写权限。推荐直接点击「前往 GitHub 提交」（免配置 PAT 自动转 PR）；如需 PAT 直提，请为该仓库开启 Contents (Read and write) 与 Pull requests (Read and write) 权限。",
+                owner, repo
+            )));
+        }
         return HttpResponse::BadGateway().json(ApiResponse::<()>::error(format!(
             "创建分支失败: HTTP {} {}",
             status, text
@@ -9463,12 +9494,23 @@ async fn prepare_community_contribution(
         }
     };
 
+    let (owner, repo) = community_archive_repo();
+    let repo_slug = format!("{}/{}", owner, repo);
+    let issue_title = format!("[Contribution] {} ({})", detail.name, detail.id);
+    let public_icon_url = app
+        .icon_url
+        .clone()
+        .filter(|url| url.starts_with("https://"));
+
     HttpResponse::Ok().json(ApiResponse::success(PrepareContributionResponse {
         app_id: detail.id.clone(),
         source,
+        repo_slug,
+        issue_title,
         github_token_configured,
         app: detail,
         icon_path,
+        icon_url: public_icon_url,
         icon_data_url,
         warnings,
     }))
@@ -9538,68 +9580,97 @@ fn community_archive_repo() -> (String, String) {
     (owner, repo)
 }
 
-// 从 PR title 提取 (\d+) 格式的 app_id
+// 从 PR / Issue title 提取末尾 (\d+) 格式的 app_id（兼容应用名自身带括号）
 fn extract_app_id_from_pr_title(title: &str) -> Option<String> {
-    let start = title.find('(')?;
-    let end = title[start + 1..].find(')')?;
-    let inner = &title[start + 1..start + 1 + end];
-    if inner.chars().all(|c| c.is_ascii_digit()) && !inner.is_empty() {
-        Some(inner.to_string())
-    } else {
-        None
+    let mut rest = title;
+    while let Some(end) = rest.rfind(')') {
+        let before_end = &rest[..end];
+        let Some(start) = before_end.rfind('(') else {
+            break;
+        };
+        let inner = before_end[start + 1..].trim();
+        if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+            return Some(inner.to_string());
+        }
+        rest = &rest[..start];
     }
+    None
 }
 
 async fn get_contributing_ids(
     admin: AuthenticatedAdmin,
     data: web::Data<AppState>,
 ) -> impl Responder {
-    let _ = admin; // 需要认证
-
     // 1. 已收录：从 community index 获取
     let index = fetch_community_delisted_index().await;
     let archived: Vec<String> = index.apps.iter().map(|app| app.id.clone()).collect();
 
-    // 2. 审核中：GitHub Search API 查 open PR
-    let mut in_review: Vec<String> = Vec::new();
-
-    // 获取 GitHub token
-    let github_token = {
-        let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
-        db.get_github_token(&admin.username)
-            .ok()
-            .flatten()
-            .map(|t| t.token)
+    // 2. 审核中：支持免 PAT 查询公开仓库的 open PR 与带 contribution 标签的 open Issue（带 2 分钟缓存）
+    let cached_in_review = {
+        let cache = CONTRIBUTING_IDS_CACHE.read().await;
+        cache.as_ref().and_then(|(at, ids)| {
+            (at.elapsed().as_secs() < CONTRIBUTING_IDS_CACHE_TTL_SECS).then(|| ids.clone())
+        })
     };
 
-    if let Some(token) = github_token {
+    let in_review = if let Some(ids) = cached_in_review {
+        ids
+    } else {
+        let github_token = {
+            let db = data.db.lock().unwrap_or_else(|e| e.into_inner());
+            db.get_github_token(&admin.username)
+                .ok()
+                .flatten()
+                .map(|t| t.token)
+        };
         let (owner, repo) = community_archive_repo();
-        let search_url = format!(
-            "https://api.github.com/search/issues?q={}&per_page=100",
-            urlencoding::encode(&format!("is:pr is:open repo:{}/{}", owner, repo))
-        );
+        let client = build_http_client();
+        let endpoints = [
+            format!(
+                "https://api.github.com/repos/{}/{}/pulls?state=open&per_page=100",
+                owner, repo
+            ),
+            format!(
+                "https://api.github.com/repos/{}/{}/issues?state=open&labels=contribution&per_page=100",
+                owner, repo
+            ),
+        ];
 
-        if let Ok(resp) = build_http_client()
-            .get(&search_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .header("User-Agent", "ipatool-community")
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await
-        {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(items) = body["items"].as_array() {
-                    for item in items {
-                        if let Some(title) = item["title"].as_str() {
-                            if let Some(app_id) = extract_app_id_from_pr_title(title) {
-                                in_review.push(app_id);
+        let mut found: HashSet<String> = HashSet::new();
+        let mut any_ok = false;
+        for url in endpoints {
+            let mut req = client
+                .get(&url)
+                .header("User-Agent", "ipatool-community")
+                .header("Accept", "application/vnd.github+json")
+                .timeout(std::time::Duration::from_secs(12));
+            if let Some(ref token) = github_token {
+                req = req.bearer_auth(token);
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(items) = resp.json::<Vec<serde_json::Value>>().await {
+                        any_ok = true;
+                        for item in items {
+                            if let Some(title) = item["title"].as_str() {
+                                if let Some(app_id) = extract_app_id_from_pr_title(title) {
+                                    found.insert(app_id);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
+
+        let mut list: Vec<String> = found.into_iter().collect();
+        list.sort();
+        if any_ok {
+            let mut cache = CONTRIBUTING_IDS_CACHE.write().await;
+            *cache = Some((Instant::now(), list.clone()));
+        }
+        list
+    };
 
     HttpResponse::Ok().json(ApiResponse::success(ContributingIdsResponse {
         archived,

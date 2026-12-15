@@ -280,15 +280,23 @@
       @download-ipa="handleOtaDownload"
     />
 
-    <!-- Community Delisted Contribution PR Dialog -->
+    <!-- Community Delisted Contribution Dialog -->
     <ArchivePublishDialog
       v-model:visible="publishDialog.visible"
       v-model:notes="publishDialog.notes"
       :app-name="publishDialog.appName"
+      :repo-slug="publishDialog.repoSlug"
+      :version-count="publishDialog.versionCount"
       :preview-json="publishDialog.previewJson"
+      :icon-data-url="publishDialog.iconDataUrl"
+      :has-downloadable-icon="publishDialog.hasDownloadableIcon"
+      :github-token-configured="publishDialog.tokenConfigured || githubTokenConfigured"
       :warnings="publishDialog.warnings"
       :loading="publishDialog.loading"
       :result="publishDialog.result"
+      @open-issue="openGithubIssue"
+      @copy-payload="copyIssuePayload"
+      @download-icon="downloadIconPng"
       @publish="handlePublishCommunity"
     />
   </div>
@@ -501,6 +509,9 @@ const {
   contributingAppId,
   publishDialog,
   prepareCandidateContribution,
+  openGithubIssue,
+  copyIssuePayload,
+  downloadIconPng,
   doPublish
 } = useArchivePublish({ githubTokenConfigured, remoteDelistedIds })
 
@@ -538,19 +549,6 @@ const canContributeArtifact = (item) => {
 
 const handleContributeArtifact = async (item) => {
   if (!item?.appId) return
-  await appStore.loadGithubTokenStatus().catch(() => {})
-  if (!githubTokenConfigured.value) {
-    Toast.show({
-      message: '请先配置 GitHub PAT 后再发起社区贡献 PR',
-      type: 'info',
-      duration: 4500,
-      action: {
-        label: '去配置',
-        onClick: () => emit('navigate-to-github')
-      }
-    })
-    return
-  }
   await prepareCandidateContribution({
     id: String(item.appId),
     archive_key: String(item.appId),
@@ -911,7 +909,7 @@ const actionSheetActions = computed(() => {
     list.push({ id: 'copy-install', label: '复制安装链接' })
   }
   if (canContributeArtifact(it)) {
-    list.push({ id: 'contribute', label: '贡献到社区归档 (PR)' })
+    list.push({ id: 'contribute', label: '贡献到社区归档' })
   }
   if (webdavConfigured.value) {
     if (isArtifactSynced(it)) {

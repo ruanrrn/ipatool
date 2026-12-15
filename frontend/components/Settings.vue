@@ -259,7 +259,7 @@ const webdavSummary = computed(() => {
 })
 
 const githubSummary = computed(() => {
-  if (!appStore.githubTokenStatus.configured) return '未配置'
+  if (!appStore.githubTokenStatus.configured) return '免 PAT 贡献已就绪（PAT 可选）'
   return appStore.githubTokenStatus.username
     ? `已连接 @${appStore.githubTokenStatus.username}`
     : '已配置 PAT'
