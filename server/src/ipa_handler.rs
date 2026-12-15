@@ -714,8 +714,11 @@ pub async fn download_ipa_with_account<S: AppleAuthService>(
         .unwrap_or("1.0");
 
     let bundle_id = metadata
-        .get("bundleId")
+        .get("softwareVersionBundleId")
+        .or_else(|| metadata.get("bundleId"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("");
 
     // OpenList 经验：iOS 16+ OTA 原生安装依赖文件名携带 @bundle_id。

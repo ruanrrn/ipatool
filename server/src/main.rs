@@ -4083,42 +4083,70 @@ async fn start_download_direct(
                         None
                     };
 
+                    let mut final_file_path = file_path.clone();
+                    let resolved_app_name = meta
+                        .as_ref()
+                        .map(|item| item.bundle_display_name.clone())
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| ipa_meta.as_ref().and_then(|m| m.item_name.clone()))
+                        .or_else(|| app_name_hint.clone())
+                        .or_else(|| {
+                            ipa_meta
+                                .as_ref()
+                                .and_then(|m| m.bundle_display_name.clone())
+                        })
+                        .unwrap_or(file_name);
+                    let resolved_bundle_id = meta
+                        .as_ref()
+                        .map(|item| item.bundle_id.clone())
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| ipa_meta.as_ref().and_then(|m| m.bundle_id.clone()))
+                        .or_else(|| bundle_id_hint.clone());
+                    let resolved_version = meta
+                        .as_ref()
+                        .map(|item| item.bundle_short_version_string.clone())
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| app_version_hint.clone())
+                        .or_else(|| app_ver_id.clone());
+
+                    // 若下载打包阶段因 metadata 缺少 softwareVersionBundleId 导致文件名未携带 @bundleId，
+                    // 在持久化与自动 WebDAV 上传之前立即规范化重命名，彻底避免生成无 @bundleId 的重复远端备份。
+                    if let (Some(ref bid), Some(ref ver)) = (&resolved_bundle_id, &resolved_version)
+                    {
+                        let current_path = PathBuf::from(&final_file_path);
+                        let expected_name =
+                            canonical_ipa_filename(&resolved_app_name, ver, Some(bid));
+                        let current_name = current_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default();
+                        if current_name != expected_name {
+                            if let Some(parent) = current_path.parent() {
+                                let target_path = parent.join(&expected_name);
+                                if !target_path.exists()
+                                    && tokio::fs::rename(&current_path, &target_path).await.is_ok()
+                                {
+                                    final_file_path = target_path.to_string_lossy().to_string();
+                                }
+                            }
+                        }
+                    }
+
                     let record = DownloadRecord {
                         id: None,
                         job_id: Some(job_id_for_task.clone()),
                         app_version_id: app_ver_id.clone(),
                         // 优先级：下载metadata > iTunesMetadata(itemName中文名) > hint > 文件名
-                        app_name: meta
-                            .as_ref()
-                            .map(|item| item.bundle_display_name.clone())
-                            .filter(|value| !value.is_empty())
-                            .or_else(|| ipa_meta.as_ref().and_then(|m| m.item_name.clone()))
-                            .or_else(|| app_name_hint.clone())
-                            .or_else(|| {
-                                ipa_meta
-                                    .as_ref()
-                                    .and_then(|m| m.bundle_display_name.clone())
-                            })
-                            .unwrap_or(file_name),
+                        app_name: resolved_app_name,
                         app_id: appid.clone(),
-                        bundle_id: meta
-                            .as_ref()
-                            .map(|item| item.bundle_id.clone())
-                            .filter(|value| !value.is_empty())
-                            .or_else(|| ipa_meta.as_ref().and_then(|m| m.bundle_id.clone()))
-                            .or_else(|| bundle_id_hint.clone()),
-                        version: meta
-                            .as_ref()
-                            .map(|item| item.bundle_short_version_string.clone())
-                            .filter(|value| !value.is_empty())
-                            .or_else(|| app_version_hint.clone())
-                            .or_else(|| app_ver_id.clone()),
+                        bundle_id: resolved_bundle_id,
+                        version: resolved_version,
                         account_email: account_email.clone(),
                         account_region: account_region.clone(),
                         download_date: Some(Utc::now().to_rfc3339()),
                         status: "completed".to_string(),
                         file_size: file_meta.map(|info| info.len() as i64),
-                        file_path: Some(file_path.clone()),
+                        file_path: Some(final_file_path.clone()),
                         install_url: None,
                         artwork_url: meta
                             .as_ref()
@@ -4156,7 +4184,7 @@ async fn start_download_direct(
                     // follows the "ready" event already sees the persisted record and its
                     // signed download/install links.
                     job_for_task
-                        .mark_ready(file_path.clone(), result.metadata.clone(), None)
+                        .mark_ready(final_file_path.clone(), result.metadata.clone(), None)
                         .await;
 
                     // WebDAV 自动上传（若已配置并启用）。
@@ -4173,7 +4201,7 @@ async fn start_download_direct(
                     if let Some(target) = webdav_target {
                         run_auto_webdav_upload(
                             &job_for_task,
-                            Path::new(&file_path),
+                            Path::new(&final_file_path),
                             &downloads_dir_for_task,
                             target,
                             db.clone(),
@@ -4543,14 +4571,14 @@ async fn get_download_url(
                             return HttpResponse::Ok().json(ApiResponse::success(serde_json::json!({
                                  "url": url,
                                  "fileName": canonical_ipa_filename(
-                                     metadata.and_then(|m| m.get("bundleDisplayName")).and_then(|v| v.as_str()).unwrap_or("app"),
+                                     metadata.and_then(|m| m.get("bundleDisplayName").or_else(|| m.get("itemName"))).and_then(|v| v.as_str()).unwrap_or("app"),
                                      metadata.and_then(|m| m.get("bundleShortVersionString")).and_then(|v| v.as_str()).unwrap_or("1.0.0"),
-                                     metadata.and_then(|m| m.get("bundleId")).and_then(|v| v.as_str())
+                                     metadata.and_then(|m| m.get("softwareVersionBundleId").or_else(|| m.get("bundleId"))).and_then(|v| v.as_str())
                                  ),
                                  "metadata": {
                                      "bundle_display_name": metadata.and_then(|m| m.get("bundleDisplayName")).and_then(|v| v.as_str()).unwrap_or(""),
                                      "bundle_short_version_string": metadata.and_then(|m| m.get("bundleShortVersionString")).and_then(|v| v.as_str()).unwrap_or(""),
-                                     "bundle_id": metadata.and_then(|m| m.get("bundleId")).and_then(|v| v.as_str()).unwrap_or(""),
+                                     "bundle_id": metadata.and_then(|m| m.get("softwareVersionBundleId").or_else(|| m.get("bundleId"))).and_then(|v| v.as_str()).unwrap_or(""),
                                      "artwork_url": metadata.and_then(|m| m.get("artworkUrl")).and_then(|v| v.as_str()).unwrap_or(""),
                                      "artist_name": metadata.and_then(|m| m.get("artistName")).and_then(|v| v.as_str()).unwrap_or(""),
                                  }
