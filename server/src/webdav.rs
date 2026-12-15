@@ -624,6 +624,8 @@ pub struct DirEntry {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// 列出 WebDAV 目录内容（指定超时，供列表接口做快速状态核对）。
@@ -650,7 +652,7 @@ async fn list_directory_inner(
         .header("Depth", "1")
         .header("Content-Type", "application/xml; charset=utf-8")
         .body(
-            r#"<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>"#,
+            r#"<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>"#,
         )
         .send()
         .await
@@ -702,12 +704,16 @@ fn parse_propfind_response(xml: &str, base_url: &str) -> Result<Vec<DirEntry>, W
     let mut entries: Vec<DirEntry> = Vec::new();
     let mut current_href: Option<String> = None;
     let mut is_collection = false;
+    let mut content_length: Option<u64> = None;
     let mut in_propstat = false;
     let mut in_prop = false;
     let mut in_href = false;
     let mut in_status = false;
+    let mut in_content_length = false;
     let mut status_is_200 = false;
+    let mut saw_status = false;
     let mut prop_has_collection = false;
+    let mut prop_content_length: Option<u64> = None;
     let mut buf = Vec::new();
 
     loop {
@@ -718,15 +724,21 @@ fn parse_propfind_response(xml: &str, base_url: &str) -> Result<Vec<DirEntry>, W
                     b"response" => {
                         current_href = None;
                         is_collection = false;
+                        content_length = None;
                         in_propstat = false;
                         in_prop = false;
+                        in_content_length = false;
                         status_is_200 = false;
+                        saw_status = false;
                         prop_has_collection = false;
+                        prop_content_length = None;
                     }
                     b"propstat" => {
                         in_propstat = true;
                         prop_has_collection = false;
+                        prop_content_length = None;
                         status_is_200 = false;
+                        saw_status = false;
                     }
                     b"prop" => {
                         if in_propstat {
@@ -736,6 +748,11 @@ fn parse_propfind_response(xml: &str, base_url: &str) -> Result<Vec<DirEntry>, W
                     b"collection" => {
                         if in_prop {
                             prop_has_collection = true;
+                        }
+                    }
+                    b"getcontentlength" => {
+                        if in_prop {
+                            in_content_length = true;
                         }
                     }
                     b"href" => {
@@ -751,21 +768,43 @@ fn parse_propfind_response(xml: &str, base_url: &str) -> Result<Vec<DirEntry>, W
                 if let Ok(text) = e.unescape() {
                     if in_href {
                         current_href = Some(text.to_string());
+                    } else if in_content_length {
+                        if let Ok(parsed) = text.trim().parse::<u64>() {
+                            prop_content_length = Some(parsed);
+                        }
                     } else if in_status {
-                        status_is_200 = text.contains("200 OK") || text.contains("200");
+                        saw_status = true;
+                        status_is_200 = propfind_status_is_success(&text);
                     }
                 }
             }
             Ok(Event::End(ref e)) => {
                 let name = e.name();
                 match name.local_name().as_ref() {
+                    b"getcontentlength" => {
+                        in_content_length = false;
+                    }
+                    b"prop" => {
+                        in_prop = false;
+                        in_content_length = false;
+                    }
                     b"propstat" => {
-                        if prop_has_collection && (status_is_200 || !in_status) {
-                            is_collection = true;
+                        let propstat_ok = status_is_200 || !saw_status;
+                        if propstat_ok {
+                            if prop_has_collection {
+                                is_collection = true;
+                            }
+                            if prop_content_length.is_some() {
+                                content_length = prop_content_length;
+                            }
                         }
                         in_propstat = false;
                         in_prop = false;
+                        in_content_length = false;
                         prop_has_collection = false;
+                        prop_content_length = None;
+                        saw_status = false;
+                        status_is_200 = false;
                     }
                     b"response" => {
                         if let Some(ref href) = current_href {
@@ -804,6 +843,7 @@ fn parse_propfind_response(xml: &str, base_url: &str) -> Result<Vec<DirEntry>, W
                                 name,
                                 path: rel_path,
                                 is_dir,
+                                size: if is_dir { None } else { content_length },
                             });
                         }
                     }
@@ -884,6 +924,7 @@ mod tests {
     <D:propstat>
       <D:prop>
         <D:resourcetype/>
+        <D:getcontentlength>123456</D:getcontentlength>
       </D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
@@ -893,6 +934,8 @@ mod tests {
         let entries = parse_propfind_response(xml, "https://example.com/dav/").unwrap();
         // Self (/dav/) should be skipped
         assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].size, None);
+        assert_eq!(entries[2].size, Some(123456));
 
         // Directories first, sorted
         assert!(entries[0].is_dir);

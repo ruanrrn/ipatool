@@ -1084,9 +1084,14 @@ const refreshSelectedAppMetadata = async () => {
       return
     }
     if (response.status === 404) {
-      // 商店未查到：标记为已下架，并尝试从本地已下载 IPA 或社区下架库补全真实名称/图标/Bundle ID
-      const patch = { isDelisted: true }
+      // 仅当后端多区核验确认已下架（或已存在于社区/本地下架记录）时才标记 isDelisted，避免把跨区未上架误标为已下架
       const localIpa = localIpaByAppId.value.get(trackId)
+      const confirmedDelisted = data?.delisted === true
+        || remoteDelistedIds.value.has(trackId)
+        || Boolean(localIpa?.delisted)
+      const patch = data?.delisted === false
+        ? { isDelisted: false }
+        : (confirmedDelisted ? { isDelisted: true } : {})
       if (localIpa) {
         if (localIpa.appName && !/^app id[:\s]/i.test(localIpa.appName)) patch.trackName = localIpa.appName
         if (localIpa.bundleId && localIpa.bundleId !== 'unknown.bundle') patch.bundleId = localIpa.bundleId
@@ -1101,6 +1106,7 @@ const refreshSelectedAppMetadata = async () => {
           const { response: cResp, data: cData } = await apiFetch(`${API_BASE}/community/delisted/${encodeURIComponent(trackId)}`)
           if (cResp.ok && cData?.ok && cData.data) {
             const cApp = cData.data
+            if (data?.delisted !== false) patch.isDelisted = true
             if (!patch.trackName && cApp.name) patch.trackName = cApp.name
             if (!patch.bundleId && cApp.bundle_id) patch.bundleId = cApp.bundle_id
             if (!patch.artistName && cApp.artist_name) patch.artistName = cApp.artist_name
@@ -1111,7 +1117,7 @@ const refreshSelectedAppMetadata = async () => {
           }
         } catch {}
       }
-      if (String(props.selectedApp?.trackId || '') === trackId) {
+      if (Object.keys(patch).length > 0 && String(props.selectedApp?.trackId || '') === trackId) {
         appStore.setSelectedApp({ ...props.selectedApp, ...patch })
       }
     }

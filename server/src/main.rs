@@ -346,7 +346,9 @@ static LOCAL_DELISTED_CANDIDATES_CACHE: std::sync::LazyLock<LocalDelistedCandida
     std::sync::LazyLock::new(|| RwLock::new(None));
 static WEBDAV_UPLOADS: std::sync::LazyLock<std::sync::RwLock<HashMap<String, WebDAVUploadStatus>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
-type WebDAVRemoteFilesCache = RwLock<Option<(Instant, DateTime<Utc>, String, HashSet<String>)>>;
+type WebDAVRemoteFilesMap = HashMap<String, Option<u64>>;
+type WebDAVRemoteFilesCache =
+    RwLock<Option<(Instant, DateTime<Utc>, String, WebDAVRemoteFilesMap)>>;
 static WEBDAV_REMOTE_FILES_CACHE: std::sync::LazyLock<WebDAVRemoteFilesCache> =
     std::sync::LazyLock::new(|| RwLock::new(None));
 type ContributingIdsCache = RwLock<Option<(Instant, Vec<String>)>>;
@@ -411,9 +413,10 @@ fn timestamp_not_newer_than(timestamp: Option<&str>, cutoff: DateTime<Utc>) -> b
 fn remote_url_confirmed_present(
     remote_url: &str,
     target: &ipa_webtool_services::webdav::WebDAVTarget,
-    remote_listing: Option<&(DateTime<Utc>, HashSet<String>)>,
+    remote_listing: Option<&(DateTime<Utc>, WebDAVRemoteFilesMap)>,
     recorded_at: Option<&str>,
     fallback_file_name: Option<&str>,
+    expected_size: Option<u64>,
 ) -> bool {
     let Some(decoded_name) = remote_filename_from_url(remote_url, target) else {
         return false;
@@ -421,24 +424,42 @@ fn remote_url_confirmed_present(
     let Some((listed_at, files)) = remote_listing else {
         return true;
     };
-    if files.contains(&decoded_name)
-        || fallback_file_name.is_some_and(|name| files.contains(name))
-    {
-        return true;
+    let matched_entry = files
+        .get(&decoded_name)
+        .or_else(|| fallback_file_name.and_then(|name| files.get(name)));
+    if let Some(remote_size) = matched_entry {
+        match (*remote_size, expected_size) {
+            (Some(r_size), Some(l_size)) if l_size > 0 && r_size != l_size => {}
+            _ => return true,
+        }
     }
     // If the upload finished strictly after this cached listing was fetched, don't treat it as stale.
     !timestamp_not_newer_than(recorded_at, *listed_at)
 }
 
+fn remote_listing_matches_exact_size(
+    remote_listing: Option<&(DateTime<Utc>, WebDAVRemoteFilesMap)>,
+    file_name: &str,
+    local_size: u64,
+) -> bool {
+    if local_size == 0 {
+        return false;
+    }
+    remote_listing.is_some_and(|(_, files)| {
+        files.get(file_name).copied().flatten() == Some(local_size)
+    })
+}
+
 fn clear_absent_webdav_uploads(
     target: &ipa_webtool_services::webdav::WebDAVTarget,
-    remote_listing: &(DateTime<Utc>, HashSet<String>),
+    remote_listing: &(DateTime<Utc>, WebDAVRemoteFilesMap),
 ) {
     let mut map = WEBDAV_UPLOADS.write().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, state| {
         if state.status != "completed" {
             return true;
         }
+        let expected_size = (state.total_bytes > 0).then_some(state.total_bytes);
         match state.remote_url.as_deref() {
             Some(url) => remote_url_confirmed_present(
                 url,
@@ -446,6 +467,7 @@ fn clear_absent_webdav_uploads(
                 Some(remote_listing),
                 Some(state.updated_at.as_str()),
                 None,
+                expected_size,
             ),
             None => false,
         }
@@ -469,7 +491,7 @@ fn clear_mismatched_webdav_uploads(target: Option<&ipa_webtool_services::webdav:
 
 async fn fetch_cached_webdav_filenames(
     target: &ipa_webtool_services::webdav::WebDAVTarget,
-) -> Option<(DateTime<Utc>, HashSet<String>)> {
+) -> Option<(DateTime<Utc>, WebDAVRemoteFilesMap)> {
     let dir_key = target.display_dir_url();
     {
         let cache = WEBDAV_REMOTE_FILES_CACHE.read().await;
@@ -485,10 +507,10 @@ async fn fetch_cached_webdav_filenames(
     let fetched_at = Utc::now();
     match ipa_webtool_services::webdav::list_directory_quick(target).await {
         Ok(entries) => {
-            let files: HashSet<String> = entries
+            let files: WebDAVRemoteFilesMap = entries
                 .into_iter()
                 .filter(|entry| !entry.is_dir)
-                .map(|entry| entry.name)
+                .map(|entry| (entry.name, entry.size))
                 .collect();
             let mut cache = WEBDAV_REMOTE_FILES_CACHE.write().await;
             *cache = Some((Instant::now(), fetched_at, dir_key, files.clone()));
@@ -3021,7 +3043,8 @@ mod tests {
             password: "p".into(),
             remote_path: "/Hubu/Save/IOS/商店app备份".into(),
         };
-        let remote_url = target.display_file_url("香色闺阁-2.56.1@com.appbox.StandarReader.ipa");
+        let file_name = "香色闺阁-2.56.1@com.appbox.StandarReader.ipa";
+        let remote_url = target.display_file_url(file_name);
         let uploaded_at = "2026-12-15T10:00:00Z";
         let later_listing_at = DateTime::parse_from_rfc3339("2026-12-15T10:05:00Z")
             .unwrap()
@@ -3033,29 +3056,65 @@ mod tests {
             &target,
             None,
             Some(uploaded_at),
-            Some("香色闺阁-2.56.1@com.appbox.StandarReader.ipa"),
+            Some(file_name),
+            Some(2048),
         ));
 
         // When a fresh listing confirms the directory is empty, invalidate stale marker.
-        let empty_listing = (later_listing_at, HashSet::new());
+        let empty_listing = (later_listing_at, HashMap::new());
         assert!(!remote_url_confirmed_present(
             &remote_url,
             &target,
             Some(&empty_listing),
             Some(uploaded_at),
-            Some("香色闺阁-2.56.1@com.appbox.StandarReader.ipa"),
+            Some(file_name),
+            Some(2048),
         ));
 
-        // When the fresh listing contains the file, marker remains valid.
-        let mut present = HashSet::new();
-        present.insert("香色闺阁-2.56.1@com.appbox.StandarReader.ipa".to_string());
+        // When a truncated remote file exists with mismatched size, invalidate & reject completion.
+        let mut truncated = HashMap::new();
+        truncated.insert(file_name.to_string(), Some(512));
+        let truncated_listing = (later_listing_at, truncated);
+        assert!(!remote_url_confirmed_present(
+            &remote_url,
+            &target,
+            Some(&truncated_listing),
+            Some(uploaded_at),
+            Some(file_name),
+            Some(2048),
+        ));
+        assert!(!remote_listing_matches_exact_size(
+            Some(&truncated_listing),
+            file_name,
+            2048,
+        ));
+
+        // Listing-only match without size metadata must stay eligible for upload probe.
+        let mut unknown_size = HashMap::new();
+        unknown_size.insert(file_name.to_string(), None);
+        let unknown_size_listing = (later_listing_at, unknown_size);
+        assert!(!remote_listing_matches_exact_size(
+            Some(&unknown_size_listing),
+            file_name,
+            2048,
+        ));
+
+        // When the fresh listing contains the exact size, both marker and listing-only match pass.
+        let mut present = HashMap::new();
+        present.insert(file_name.to_string(), Some(2048));
         let present_listing = (later_listing_at, present);
         assert!(remote_url_confirmed_present(
             &remote_url,
             &target,
             Some(&present_listing),
             Some(uploaded_at),
-            Some("香色闺阁-2.56.1@com.appbox.StandarReader.ipa"),
+            Some(file_name),
+            Some(2048),
+        ));
+        assert!(remote_listing_matches_exact_size(
+            Some(&present_listing),
+            file_name,
+            2048,
         ));
     }
 
@@ -3742,7 +3801,10 @@ mod tests {
                         .await
                         .unwrap();
                 } else if first_line.starts_with("PROPFIND ") {
-                    let xml = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/Demo-1.0@com.example.demo.ipa</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+                    let len = uploaded_len.unwrap_or(0);
+                    let xml = format!(
+                        r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/dav/IOS/%E5%95%86%E5%BA%97app%E5%A4%87%E4%BB%BD/Demo-1.0@com.example.demo.ipa</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>{len}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                    );
                     let resp = format!(
                         "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         xml.len(),
@@ -4203,15 +4265,14 @@ async fn start_download_direct(
                         .and_then(|value| serde_json::to_string(value).ok());
                     let meta = result.metadata.clone();
 
-                    // 判定是否已下架：优先使用前端显式标记；若无真实商店名与图标（如直输 App ID），
-                    // 结合 iTunes Lookup 二次确认，避免把仍在商店的应用误标或漏标。
-                    let delisted_status: Option<bool> = if delisted_hint == Some(true) {
-                        Some(true)
-                    } else if app_name_hint.is_none() && artwork_url_hint.is_none() {
-                        match check_app_still_on_store(&appid, account_region.as_deref()).await {
-                            Some(still_on_store) => Some(!still_on_store),
-                            None => Some(true),
-                        }
+                    // 判定是否已下架：不盲信客户端提示，统一经多区 iTunes Lookup 确认，
+                    // 避免把仅在当前区服未上架的应用误标为已下架并推入社区待贡献。
+                    let delisted_status: Option<bool> = if delisted_hint == Some(true)
+                        || (app_name_hint.is_none() && artwork_url_hint.is_none())
+                    {
+                        check_app_still_on_store(&appid, account_region.as_deref())
+                            .await
+                            .map(|still_on_store| !still_on_store)
                     } else if artwork_url_hint.is_some() {
                         Some(false)
                     } else {
@@ -5533,8 +5594,20 @@ async fn app_meta(query: web::Query<AppMetaQuery>) -> impl Responder {
                     {
                         HttpResponse::Ok().json(ApiResponse::success(format_itunes_app(app)))
                     } else {
-                        HttpResponse::NotFound()
-                            .json(ApiResponse::<String>::error("未找到应用元数据".to_string()))
+                        let confirmed_delisted =
+                            check_app_still_on_store(query.appid.trim(), Some(&region))
+                                .await
+                                .map(|still_on_store| !still_on_store);
+                        let msg = if confirmed_delisted == Some(false) {
+                            "当前区服未上架该应用"
+                        } else {
+                            "未找到应用元数据"
+                        };
+                        HttpResponse::NotFound().json(serde_json::json!({
+                            "ok": false,
+                            "error": msg,
+                            "delisted": confirmed_delisted,
+                        }))
                     }
                 }
                 Err(e) => HttpResponse::InternalServerError().json(ApiResponse::<String>::error(
@@ -6967,7 +7040,7 @@ fn list_ipa_artifacts(
     downloads_dir: &Path,
     base_url: &str,
     webdav_target: Option<&ipa_webtool_services::webdav::WebDAVTarget>,
-    remote_listing: Option<&(DateTime<Utc>, HashSet<String>)>,
+    remote_listing: Option<&(DateTime<Utc>, WebDAVRemoteFilesMap)>,
 ) -> Vec<IpaArtifactView> {
     if let (Some(target), Some(listing)) = (webdav_target, remote_listing) {
         clear_absent_webdav_uploads(target, listing);
@@ -6988,12 +7061,16 @@ fn list_ipa_artifacts(
                 if !remote_url_matches_target(&remote_url, target) {
                     continue;
                 }
+                let expected_size = record
+                    .file_size
+                    .and_then(|s| (s > 0).then_some(s as u64));
                 if !remote_url_confirmed_present(
                     &remote_url,
                     target,
                     remote_listing,
                     record.webdav_uploaded_at.as_deref(),
                     None,
+                    expected_size,
                 ) {
                     if let Some(id) = record.id {
                         stale_webdav_record_ids.push(id);
@@ -7114,6 +7191,10 @@ fn list_ipa_artifacts(
                 .or_else(|| ipa_meta.as_ref().and_then(|m| m.bundle_version.clone()));
 
             // 合并内存态、SQLite 持久化态（含同版本备份）、远端 WebDAV 目录核对态
+            let record_uploaded_at = record
+                .as_ref()
+                .and_then(|r| r.webdav_uploaded_at.as_deref());
+            let expected_size = (artifact.file_size > 0).then_some(artifact.file_size);
             let webdav_upload = webdav_uploads
                 .get(&artifact.id)
                 .filter(|state| {
@@ -7127,6 +7208,7 @@ fn list_ipa_artifacts(
                             remote_listing,
                             Some(state.updated_at.as_str()),
                             Some(&artifact.file_name),
+                            expected_size,
                         ),
                         _ => false,
                     }
@@ -7142,8 +7224,9 @@ fn list_ipa_artifacts(
                                 url,
                                 target,
                                 remote_listing,
-                                record.as_ref().and_then(|r| r.webdav_uploaded_at.as_deref()),
+                                record_uploaded_at,
                                 Some(&artifact.file_name),
+                                expected_size,
                             )
                         })
                     {
@@ -7179,22 +7262,24 @@ fn list_ipa_artifacts(
                             });
                         }
                     }
-                    if let Some((_, files)) = remote_listing {
-                        if files.contains(&artifact.file_name) {
-                            return Some(WebDAVUploadStatus {
-                                status: "completed".to_string(),
-                                uploaded_bytes: artifact.file_size,
-                                total_bytes: artifact.file_size,
-                                progress: 100,
-                                remote_url: Some(target.display_file_url(&artifact.file_name)),
-                                error: None,
-                                skipped: false,
-                                updated_at: artifact
-                                    .modified_at
-                                    .map(|dt| dt.to_rfc3339())
-                                    .unwrap_or_else(|| Utc::now().to_rfc3339()),
-                            });
-                        }
+                    if remote_listing_matches_exact_size(
+                        remote_listing,
+                        &artifact.file_name,
+                        artifact.file_size,
+                    ) {
+                        return Some(WebDAVUploadStatus {
+                            status: "completed".to_string(),
+                            uploaded_bytes: artifact.file_size,
+                            total_bytes: artifact.file_size,
+                            progress: 100,
+                            remote_url: Some(target.display_file_url(&artifact.file_name)),
+                            error: None,
+                            skipped: false,
+                            updated_at: artifact
+                                .modified_at
+                                .map(|dt| dt.to_rfc3339())
+                                .unwrap_or_else(|| Utc::now().to_rfc3339()),
+                        });
                     }
                     None
                 });
