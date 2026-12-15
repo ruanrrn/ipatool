@@ -445,9 +445,8 @@ fn remote_listing_matches_exact_size(
     if local_size == 0 {
         return false;
     }
-    remote_listing.is_some_and(|(_, files)| {
-        files.get(file_name).copied().flatten() == Some(local_size)
-    })
+    remote_listing
+        .is_some_and(|(_, files)| files.get(file_name).copied().flatten() == Some(local_size))
 }
 
 fn clear_absent_webdav_uploads(
@@ -7061,9 +7060,7 @@ fn list_ipa_artifacts(
                 if !remote_url_matches_target(&remote_url, target) {
                     continue;
                 }
-                let expected_size = record
-                    .file_size
-                    .and_then(|s| (s > 0).then_some(s as u64));
+                let expected_size = record.file_size.and_then(|s| (s > 0).then_some(s as u64));
                 if !remote_url_confirmed_present(
                     &remote_url,
                     target,
