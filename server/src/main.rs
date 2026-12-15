@@ -3080,6 +3080,10 @@ mod tests {
             resolve_store_status_from_cache(Some(&pos_entry), &us_cn),
             StoreCacheLookup::Hit(true)
         );
+
+        let regions =
+            collect_probe_regions(&["us".to_string(), "jp".to_string(), "US".to_string()]);
+        assert_eq!(regions, vec!["US", "JP", "CN"]);
     }
 
     #[test]
@@ -8281,19 +8285,16 @@ fn resolve_store_status_from_cache(
     }
 }
 
-/// 检查应用是否仍在 App Store 上架。
-/// 按优先地区（账号地区 -> US -> CN 去重）探测：
-/// - 任意地区返回 `resultCount > 0` -> `Some(true)`（仍在商店）
-/// - 全部探测地区均正常返回 200 且 `resultCount == 0` -> `Some(false)`（确认已下架）
-/// - 负缓存按已探测地区集合记录：后续若传入未探测过的地区（如 JP），会补查该地区而非复用旧负缓存
-/// - 发生网络/非 200 错误且未命中任何上架记录 -> `None`（状态不确定，不误标）
-async fn check_app_still_on_store(app_id: &str, preferred_region: Option<&str>) -> Option<bool> {
-    let mut required_regions: Vec<String> = Vec::with_capacity(3);
-    if let Some(pref) = preferred_region
-        .map(str::trim)
-        .filter(|r| r.len() >= 2 && r.len() <= 3)
-    {
-        required_regions.push(pref.to_uppercase());
+fn collect_probe_regions(preferred_regions: &[String]) -> Vec<String> {
+    let mut required_regions: Vec<String> = Vec::with_capacity(preferred_regions.len() + 2);
+    for pref in preferred_regions {
+        let trimmed = pref.trim();
+        if trimmed.len() >= 2 && trimmed.len() <= 3 {
+            let upper = trimmed.to_uppercase();
+            if !required_regions.contains(&upper) {
+                required_regions.push(upper);
+            }
+        }
     }
     for fallback in ["US", "CN"] {
         if !required_regions
@@ -8303,6 +8304,20 @@ async fn check_app_still_on_store(app_id: &str, preferred_region: Option<&str>) 
             required_regions.push(fallback.to_string());
         }
     }
+    required_regions
+}
+
+/// 检查应用是否仍在 App Store 上架。
+/// 按所有优先地区（账号地区集合 -> US -> CN 去重）探测：
+/// - 任意地区返回 `resultCount > 0` -> `Some(true)`（仍在商店）
+/// - 全部探测地区均正常返回 200 且 `resultCount == 0` -> `Some(false)`（确认已下架）
+/// - 负缓存按已探测地区集合记录：后续若传入未探测过的地区（如 JP），会补查该地区而非复用旧负缓存
+/// - 发生网络/非 200 错误且未命中任何上架记录 -> `None`（状态不确定，不误标）
+async fn check_app_still_on_store_in_regions(
+    app_id: &str,
+    preferred_regions: &[String],
+) -> Option<bool> {
+    let required_regions = collect_probe_regions(preferred_regions);
 
     let lookup_plan = {
         let cache = STORE_STATUS_CACHE.read().await;
@@ -8378,6 +8393,13 @@ async fn check_app_still_on_store(app_id: &str, preferred_region: Option<&str>) 
     None
 }
 
+async fn check_app_still_on_store(app_id: &str, preferred_region: Option<&str>) -> Option<bool> {
+    let preferred = preferred_region
+        .map(|r| vec![r.to_string()])
+        .unwrap_or_default();
+    check_app_still_on_store_in_regions(app_id, &preferred).await
+}
+
 /// 在后台异步执行历史下架标记回填（单飞 + 冷却保护），绝不阻塞本地 IPA / 收藏列表响应。
 fn trigger_delisted_backfill_in_background(db: Arc<Mutex<Database>>) {
     {
@@ -8411,21 +8433,34 @@ fn trigger_delisted_backfill_in_background(db: Arc<Mutex<Database>>) {
     });
 }
 
-/// 为历史记录中 `delisted IS NULL` 的已完成下载回填下架标记（按 app_id 去重并并发探测，
+/// 为历史记录中 `delisted IS NULL` 的已完成下载回填下架标记（按 app_id 聚合全部历史区服并发探测，
 /// 结果写回 SQLite，后续请求零网络开销）。
 async fn backfill_missing_delisted_flags(db: &Arc<Mutex<Database>>) -> bool {
-    let pending: Vec<(String, Option<String>)> = {
+    let pending: Vec<(String, Vec<String>)> = {
         let db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
         let records = db_guard.get_all_download_records().unwrap_or_default();
-        let mut seen: HashMap<String, Option<String>> = HashMap::new();
+        let mut regions_by_app: HashMap<String, Vec<String>> = HashMap::new();
+        let mut pending_ids: HashSet<String> = HashSet::new();
         for record in records {
-            if record.delisted.is_some() {
-                continue;
-            }
             if !record.status.eq_ignore_ascii_case("completed") {
                 continue;
             }
             if !is_valid_app_id(&record.app_id) {
+                continue;
+            }
+            if let Some(region) = record
+                .account_region
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                let upper = region.to_uppercase();
+                let list = regions_by_app.entry(record.app_id.clone()).or_default();
+                if !list.contains(&upper) {
+                    list.push(upper);
+                }
+            }
+            if record.delisted.is_some() {
                 continue;
             }
             let file_exists = record
@@ -8433,13 +8468,17 @@ async fn backfill_missing_delisted_flags(db: &Arc<Mutex<Database>>) -> bool {
                 .as_deref()
                 .filter(|p| !p.trim().is_empty())
                 .is_some_and(|p| Path::new(p).exists());
-            if !file_exists {
-                continue;
+            if file_exists {
+                pending_ids.insert(record.app_id);
             }
-            seen.entry(record.app_id)
-                .or_insert_with(|| record.account_region.filter(|r| !r.trim().is_empty()));
         }
-        seen.into_iter().collect()
+        pending_ids
+            .into_iter()
+            .map(|app_id| {
+                let regions = regions_by_app.remove(&app_id).unwrap_or_default();
+                (app_id, regions)
+            })
+            .collect()
     };
 
     if pending.is_empty() {
@@ -8447,8 +8486,8 @@ async fn backfill_missing_delisted_flags(db: &Arc<Mutex<Database>>) -> bool {
     }
 
     let results: Vec<(String, bool)> = stream::iter(pending)
-        .map(|(app_id, region)| async move {
-            let status = check_app_still_on_store(&app_id, region.as_deref()).await;
+        .map(|(app_id, regions)| async move {
+            let status = check_app_still_on_store_in_regions(&app_id, &regions).await;
             (app_id, status)
         })
         .buffer_unordered(STORE_STATUS_CHECK_CONCURRENCY)
@@ -8591,6 +8630,7 @@ async fn build_local_delisted_candidates(
     // 第一阶段：按 app_id 分组聚合下载记录 + 收集每 app 的原始记录（用于后续文件存在性检查）
     let mut grouped: HashMap<String, LocalDelistedCandidate> = HashMap::new();
     let mut all_records_for_app: HashMap<String, Vec<&DownloadRecord>> = HashMap::new();
+    let mut all_regions_for_app: HashMap<String, Vec<String>> = HashMap::new();
 
     for record in &records {
         if record.app_id.trim().is_empty() {
@@ -8598,6 +8638,17 @@ async fn build_local_delisted_candidates(
         }
         if !record.status.eq_ignore_ascii_case("completed") {
             continue;
+        }
+        if let Some(ref region) = record.account_region {
+            let region = region.trim().to_uppercase();
+            if !region.is_empty() {
+                let list = all_regions_for_app
+                    .entry(record.app_id.clone())
+                    .or_default();
+                if !list.contains(&region) {
+                    list.push(region);
+                }
+            }
         }
         // 只看下载时已标记为下架的记录
         if record.delisted != Some(true) {
@@ -8722,11 +8773,16 @@ async fn build_local_delisted_candidates(
         .collect::<Vec<_>>();
 
     let mut items = stream::iter(pending)
-        .map(|(app_id, candidate)| async move {
-            let preferred_region = candidate.countries.first().cloned();
-            let still_on_store =
-                check_app_still_on_store(&app_id, preferred_region.as_deref()).await == Some(true);
-            (candidate, still_on_store)
+        .map(|(app_id, candidate)| {
+            let probe_regions = all_regions_for_app
+                .remove(&app_id)
+                .unwrap_or_else(|| candidate.countries.clone());
+            async move {
+                let still_on_store = check_app_still_on_store_in_regions(&app_id, &probe_regions)
+                    .await
+                    == Some(true);
+                (candidate, still_on_store)
+            }
         })
         .buffer_unordered(STORE_STATUS_CHECK_CONCURRENCY)
         .filter_map(|(mut candidate, still_on_store)| async move {
