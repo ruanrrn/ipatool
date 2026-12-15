@@ -2,17 +2,18 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   DEFAULT_COMMUNITY_REPO,
+  DEFAULT_ISSUE_TEMPLATE,
   buildContributionIssueSubmission,
   buildContributionPayload
 } from '../utils/contributionIssue.js'
 
-test('buildContributionPayload strips secrets, merges notes, and keeps only https icon_url', () => {
+test('buildContributionPayload strips secrets, placeholder artist_name, merges notes, and keeps only https icon_url', () => {
   const payload = buildContributionPayload({
     app: {
       id: '1210562295',
       name: 'Thor',
       bundle_id: 'com.pixelcyber.thor',
-      artist_name: 'PixelCyber',
+      artist_name: 'local-download-records',
       countries: ['cn', 'US', 'CN'],
       token: 'secret-token-must-not-leak',
       apple_id: 'user@example.com',
@@ -40,7 +41,7 @@ test('buildContributionPayload strips secrets, merges notes, and keeps only http
   assert.equal(payload.id, '1210562295')
   assert.equal(payload.name, 'Thor')
   assert.equal(payload.bundle_id, 'com.pixelcyber.thor')
-  assert.equal(payload.artist_name, 'PixelCyber')
+  assert.equal('artist_name' in payload, false)
   assert.deepEqual(payload.countries, ['CN', 'US'])
   assert.deepEqual(payload.notes, ['无开屏广告', '支持 iOS 15'])
   assert.equal(payload.icon_url, 'https://is1-ssl.mzstatic.com/image/thumb/thor.png')
@@ -57,73 +58,88 @@ test('buildContributionPayload strips secrets, merges notes, and keeps only http
   assert.equal('cookie' in payload.versions[0], false)
 })
 
-test('buildContributionIssueSubmission produces pre-filled GitHub Issue URL with fenced JSON', () => {
+test('buildContributionIssueSubmission targets Issue Form template and pre-fills title + payload JSON', () => {
   const result = buildContributionIssueSubmission({
     repoSlug: DEFAULT_COMMUNITY_REPO,
-    issueTitle: '[Contribution] 爱阅书香 (1453686961)',
+    issueTitle: '[Contribution] 爱阅书香 (1137819437)',
     app: {
-      id: '1453686961',
+      id: '1137819437',
       name: '爱阅书香',
-      bundle_id: 'com.iyueshuxiang.app',
+      bundle_id: 'one.icc.iFreeTime',
       countries: ['CN'],
-      versions: [{ version_id: '842312345', version: '2.1.0', source: 'local' }]
+      versions: [{ version_id: '842312345', version: '6.8.5', source: 'local' }]
     },
-    notesText: '经典阅读器',
-    hasDownloadableIcon: true
+    notesText: '经典阅读器'
   })
 
   assert.equal(result.truncated, false)
+  assert.equal(result.slimmed, false)
   assert.equal(result.compactUsed, false)
   const parsedUrl = new URL(result.url)
   assert.equal(parsedUrl.origin, 'https://github.com')
   assert.equal(parsedUrl.pathname, '/ruanrrn/ipa-archive/issues/new')
+  assert.equal(parsedUrl.searchParams.get('template'), DEFAULT_ISSUE_TEMPLATE)
   assert.equal(parsedUrl.searchParams.get('labels'), 'contribution')
-  assert.equal(parsedUrl.searchParams.get('title'), '[Contribution] 爱阅书香 (1453686961)')
+  assert.equal(parsedUrl.searchParams.get('title'), '[Contribution] 爱阅书香 (1137819437)')
+  assert.equal(parsedUrl.searchParams.get('body'), null)
 
-  const body = parsedUrl.searchParams.get('body') || ''
-  assert.match(body, /```json\n\{[\s\S]*\}\n```/)
-  assert.match(body, /下载图标 PNG/)
-  const jsonMatch = body.match(/```json\n([\s\S]*?)\n```/)
-  const embedded = JSON.parse(jsonMatch[1])
-  assert.equal(embedded.id, '1453686961')
+  const prefilled = parsedUrl.searchParams.get('payload') || ''
+  const embedded = JSON.parse(prefilled)
+  assert.equal(embedded.id, '1137819437')
   assert.equal(embedded.name, '爱阅书香')
   assert.deepEqual(embedded.notes, ['经典阅读器'])
   assert.equal(embedded.versions.length, 1)
 })
 
-test('buildContributionIssueSubmission switches to compact JSON then clipboard fallback for huge version lists', () => {
-  const versions = Array.from({ length: 120 }, (_, i) => ({
+test('buildContributionIssueSubmission uses compact JSON then auto-enrich slimmed payload without dropping local versions', () => {
+  const localVersion = {
+    version_id: '846781054',
+    version: '6.8.5',
+    size_bytes: 12345678,
+    description: '本地实测可用',
+    source: 'local'
+  }
+  const externalVersions = Array.from({ length: 120 }, (_, i) => ({
     version_id: String(800000000 + i),
     version: `1.${i}.0`,
-    released_at: '2024-01-01T00:00:00Z',
-    size_bytes: 1024 * 1024 + i,
-    source: 'local'
+    released_at: '2024-01-01 00:00:00',
+    source: 'timbrd'
   }))
 
-  // Compute exact cap strictly between compact and pretty URL lengths
-  const mediumVersions = versions.slice(0, 12)
+  // Tier 2: Compact JSON when pretty slightly exceeds cap
+  const mediumVersions = [localVersion, ...externalVersions.slice(0, 12)]
   const prettyProbe = buildContributionIssueSubmission({
-    app: { id: '1210562295', name: 'Thor', versions: mediumVersions },
+    app: { id: '1137819437', name: '爱阅书香', versions: mediumVersions },
     maxUrlLength: 50000
   })
   const compactCap = prettyProbe.url.length - 100
   const compactResult = buildContributionIssueSubmission({
-    app: { id: '1210562295', name: 'Thor', versions: mediumVersions },
+    app: { id: '1137819437', name: '爱阅书香', versions: mediumVersions },
     maxUrlLength: compactCap
   })
   assert.equal(compactResult.compactUsed, true)
+  assert.equal(compactResult.slimmed, false)
   assert.equal(compactResult.truncated, false)
   assert.ok(compactResult.url.length <= compactCap)
 
-  // Huge payload falls back cleanly while preserving ALL 120 versions in fullBody
+  // Tier 3: 121-version payload slims cleanly into URL <= 6200, keeps local version + auto_enrich_versions: true!
   const hugeResult = buildContributionIssueSubmission({
-    app: { id: '1210562295', name: 'Thor', versions },
-    maxUrlLength: 4000
+    app: { id: '1137819437', name: '爱阅书香', versions: [...externalVersions, localVersion] },
+    maxUrlLength: 6200
   })
-  assert.equal(hugeResult.truncated, true)
-  assert.ok(hugeResult.url.length <= 4000)
-  const match = hugeResult.fullBody.match(/```json\n([\s\S]*?)\n```/)
-  assert.ok(match)
-  const embedded = JSON.parse(match[1])
-  assert.equal(embedded.versions.length, 120)
+  assert.equal(hugeResult.slimmed, true)
+  assert.equal(hugeResult.truncated, false)
+  assert.ok(hugeResult.url.length <= 6200)
+  const parsed = new URL(hugeResult.url)
+  assert.equal(parsed.searchParams.get('template'), DEFAULT_ISSUE_TEMPLATE)
+  const slimObj = JSON.parse(parsed.searchParams.get('payload') || '{}')
+  assert.equal(slimObj.auto_enrich_versions, true)
+  assert.equal(slimObj.versions[0].version, '6.8.5')
+  assert.equal(slimObj.versions[0].source, 'local')
+  assert.equal(slimObj.versions[0].size_bytes, 12345678)
+  assert.ok(slimObj.versions.length > 1 && slimObj.versions.length < 121)
+
+  // Full body for manual copy still preserves ALL 121 versions
+  const fullObj = JSON.parse(hugeResult.fullBody)
+  assert.equal(fullObj.versions.length, 121)
 })

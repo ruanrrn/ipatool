@@ -1,5 +1,6 @@
 export const DEFAULT_COMMUNITY_REPO = 'ruanrrn/ipa-archive'
-export const DEFAULT_MAX_ISSUE_URL_LEN = 7000
+export const DEFAULT_ISSUE_TEMPLATE = 'delisted-app.yml'
+export const DEFAULT_MAX_ISSUE_URL_LEN = 6200
 const MAX_VERSIONS_PER_SUBMISSION = 200
 
 const ALLOWED_SOURCES = new Set(['local', 'external', 'community', 'timbrd', 'bilin'])
@@ -120,41 +121,60 @@ export const buildContributionPayload = ({ app, notesText, iconUrl } = {}) => {
   return payload
 }
 
-export const formatContributionIssueBody = (
-  payload,
-  { compact = false, hasDownloadableIcon = false } = {}
-) => {
-  const jsonText = compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)
-  const sections = [
-    '### 应用元数据',
-    '',
-    '```json',
-    jsonText,
-    '```'
+export const formatContributionJson = (payload, { compact = false } = {}) =>
+  compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)
+
+const buildIssueFormUrl = (repoSlug, title, payloadText, template = DEFAULT_ISSUE_TEMPLATE) => {
+  const pairs = [
+    ['template', template],
+    ['labels', 'contribution'],
+    ['title', title]
   ]
-
-  if (hasDownloadableIcon && !payload?.icon_url) {
-    sections.push(
-      '',
-      '### 图标（可选）',
-      '<!-- 如需附带应用图标，可在 ipatool 弹窗点击「下载图标 PNG」后直接拖入此处，机器人会自动归档 -->'
-    )
+  if (payloadText) {
+    pairs.push(['payload', payloadText])
   }
-
-  sections.push(
-    '',
-    '<!-- 由 ipatool 自动生成，不含任何 Apple ID / Token 凭证。点击 Submit new issue 后，GitHub Actions 将自动校验并创建 PR。 -->'
-  )
-
-  return sections.join('\n')
+  const query = pairs
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&')
+  return `https://github.com/${repoSlug}/issues/new?${query}`
 }
 
-const buildIssueUrl = (repoSlug, title, body) => {
-  const params = new URLSearchParams()
-  params.set('labels', 'contribution')
-  params.set('title', title)
-  if (body) params.set('body', body)
-  return `https://github.com/${repoSlug}/issues/new?${params.toString()}`
+const isEssentialVersion = (ver) =>
+  Boolean(ver && (ver.source === 'local' || ver.size_bytes || ver.description))
+
+const buildSlimPayloadForUrl = (payload, slug, title, maxUrlLength) => {
+  const allVersions = Array.isArray(payload.versions) ? payload.versions : []
+  const essential = allVersions.filter(isEssentialVersion)
+  const supplemental = allVersions.filter((v) => !isEssentialVersion(v))
+  const ordered = [...essential, ...supplemental]
+  if (ordered.length === 0) return null
+
+  // Binary search largest prefix of `ordered` that fits comfortably under maxUrlLength
+  const makeCandidate = (count) => {
+    const slim = {
+      ...payload,
+      versions: ordered.slice(0, count),
+      auto_enrich_versions: true
+    }
+    const text = formatContributionJson(slim, { compact: true })
+    const url = buildIssueFormUrl(slug, title, text)
+    return { slim, text, url }
+  }
+
+  let lo = 1
+  let hi = ordered.length
+  let best = null
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    const cand = makeCandidate(mid)
+    if (cand.url.length <= maxUrlLength) {
+      best = cand
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return best
 }
 
 export const buildContributionIssueSubmission = ({
@@ -163,60 +183,74 @@ export const buildContributionIssueSubmission = ({
   app = {},
   notesText,
   iconUrl = '',
-  hasDownloadableIcon = false,
   maxUrlLength = DEFAULT_MAX_ISSUE_URL_LEN
 } = {}) => {
   const slug = cleanString(repoSlug) || DEFAULT_COMMUNITY_REPO
   const payload = buildContributionPayload({ app, notesText, iconUrl })
   const title = cleanString(issueTitle) || `[Contribution] ${payload.name || payload.id} (${payload.id})`
 
-  const fullBody = formatContributionIssueBody(payload, {
-    compact: false,
-    hasDownloadableIcon
-  })
-  const prettyUrl = buildIssueUrl(slug, title, fullBody)
+  const fullBody = formatContributionJson(payload, { compact: false })
+
+  // Tier 1: Pretty JSON directly pre-filled into GitHub Issue Form `id: payload`
+  const prettyUrl = buildIssueFormUrl(slug, title, fullBody)
   if (prettyUrl.length <= maxUrlLength) {
     return {
       repoSlug: slug,
       title,
       payload,
       fullBody,
-      urlBody: fullBody,
+      urlPayload: fullBody,
       url: prettyUrl,
+      slimmed: false,
       truncated: false,
       compactUsed: false
     }
   }
 
-  const compactBody = formatContributionIssueBody(payload, {
-    compact: true,
-    hasDownloadableIcon
-  })
-  const compactUrl = buildIssueUrl(slug, title, compactBody)
+  // Tier 2: Compact JSON (100% of versions, zero loss)
+  const compactBody = formatContributionJson(payload, { compact: true })
+  const compactUrl = buildIssueFormUrl(slug, title, compactBody)
   if (compactUrl.length <= maxUrlLength) {
     return {
       repoSlug: slug,
       title,
       payload,
       fullBody,
-      urlBody: compactBody,
+      urlPayload: compactBody,
       url: compactUrl,
+      slimmed: false,
       truncated: false,
       compactUsed: true
     }
   }
 
-  const fallbackBody =
-    '<!-- 应用版本较多，完整贡献内容已自动复制到剪贴板，请直接粘贴到此正文框后点击 Submit new issue -->\n'
-  const fallbackUrl = buildIssueUrl(slug, title, fallbackBody)
+  // Tier 3: Keep all local/annotated versions + latest versions fitting URL cap,
+  // and signal ipa-archive GitHub Actions bot to auto-enrich remaining public versions!
+  const slimmed = buildSlimPayloadForUrl(payload, slug, title, maxUrlLength)
+  if (slimmed) {
+    return {
+      repoSlug: slug,
+      title,
+      payload: slimmed.slim,
+      fullBody,
+      urlPayload: slimmed.text,
+      url: slimmed.url,
+      slimmed: true,
+      truncated: false,
+      compactUsed: true
+    }
+  }
 
+  // Extreme fallback (e.g. artificially tiny maxUrlLength in tests): open pre-titled form + clipboard
+  const fallbackUrl = buildIssueFormUrl(slug, title, '')
   return {
     repoSlug: slug,
     title,
     payload,
     fullBody,
-    urlBody: fallbackBody,
+    urlPayload: '',
     url: fallbackUrl,
+    slimmed: false,
     truncated: true,
     compactUsed: false
   }

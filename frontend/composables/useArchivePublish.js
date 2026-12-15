@@ -151,8 +151,7 @@ export const useArchivePublish = ({ githubTokenConfigured, remoteDelistedIds }) 
       issueTitle: publishDialog.issueTitle,
       app: publishDialog.rawApp || { id: publishDialog.appId, name: publishDialog.appName },
       notesText: publishDialog.notes,
-      iconUrl: publishDialog.iconUrl,
-      hasDownloadableIcon: publishDialog.hasDownloadableIcon
+      iconUrl: publishDialog.iconUrl
     })
 
   const openGithubIssue = async () => {
@@ -172,11 +171,11 @@ export const useArchivePublish = ({ githubTokenConfigured, remoteDelistedIds }) 
         ok: true,
         url: submission.url,
         msg: copied
-          ? '版本较多，完整贡献内容已复制到剪贴板。请在打开的 GitHub Issue 正文框直接粘贴后点击「Submit new issue」，机器人将自动校验并创建 PR。'
-          : '版本较多，请先点击「复制内容」再粘贴到 GitHub Issue 正文框提交。'
+          ? '内容超长，完整 JSON 已复制到剪贴板。请在打开的 GitHub 表单「应用元数据 JSON」框粘贴后点击 Create，机器人将自动校验并创建 PR。'
+          : '内容超长，请先点击「复制内容」再粘贴到 GitHub 表单提交。'
       }
       Toast[copied ? 'info' : 'warning'](
-        copied ? '完整内容已复制，请在 GitHub 页面粘贴后提交' : '请先点击「复制内容」再前往 GitHub 粘贴'
+        copied ? '完整内容已复制，请在 GitHub 表单粘贴后提交' : '请先点击「复制内容」再前往 GitHub 粘贴'
       )
       return submission
     }
@@ -185,7 +184,7 @@ export const useArchivePublish = ({ githubTokenConfigured, remoteDelistedIds }) 
       publishDialog.result = {
         ok: true,
         url: submission.url,
-        msg: '浏览器拦截了新标签页弹窗，请点击下方链接前往 GitHub 提交，机器人将自动校验并创建 PR。'
+        msg: '浏览器拦截了新标签页弹窗，请点击下方链接前往 GitHub（已自动预填标题与内容），核对后点击 Create 即可。'
       }
       Toast.info('请点击弹窗中的链接前往 GitHub 提交')
       return submission
@@ -194,9 +193,11 @@ export const useArchivePublish = ({ githubTokenConfigured, remoteDelistedIds }) 
     publishDialog.result = {
       ok: true,
       url: submission.url,
-      msg: '已打开 GitHub Issue 预填页。核对后点击「Submit new issue」，仓库机器人会自动校验并创建 PR。'
+      msg: submission.slimmed
+        ? '已打开 GitHub 贡献表单并自动预填元数据（其余历史版本将由机器人自动补全）。直接点击 Create 即可自动创建 PR。'
+        : '已打开 GitHub 贡献表单并自动预填标题与完整元数据。核对后直接点击 Create，机器人将自动校验并创建 PR。'
     }
-    Toast.success('已打开 GitHub 贡献页')
+    Toast.success('已打开 GitHub 表单并预填内容')
     return submission
   }
 
@@ -204,7 +205,7 @@ export const useArchivePublish = ({ githubTokenConfigured, remoteDelistedIds }) 
     const submission = getIssueSubmission()
     const copied = await copyTextToClipboard(submission.fullBody)
     if (copied) {
-      Toast.success('已复制贡献 Markdown 内容')
+      Toast.success('已复制贡献 JSON 内容')
     } else {
       Toast.error('复制失败，请手动选中预览内容复制')
     }
